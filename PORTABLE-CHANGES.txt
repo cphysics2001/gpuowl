@@ -1,0 +1,29 @@
+Changes from PRPLL-Integer-Autotune-20261029
+
+1. The common execution tuner is available in CUDA and OpenCL. OpenCL searches
+   NTT_WEIGHT_TABLE, INPLACE_TILE31/61 and NTT_TRANSPOSE31/61. Ordinary -tune
+   invokes this pass, and -tune execution retunes it without replacing tune.txt.
+   CUDA retains its graph batching, PDL and persisting-L2 searches.
+
+2. CUDA PDL normalizes the two mutable-data LOADS digits to explicit coherent
+   load modes (2=cg, 3=cs, 4=lu); unsupported/default/noncoherent modes become 4.
+   Immutable twiddle-table load modes are preserved. Both manual configuration
+   and the tuner use this rule; the tuner persists the effective LOADS value.
+   Separate-queue, zero-hack, modular-multiply and store-mode changes alone did
+   not repair the failing default-load PDL case on RTX 5090; LOADS=11044 did.
+   This is a correctness constraint, not a claimed speed improvement.
+
+3. Intel OpenCL uses the existing NO_INT128 integer implementation automatically.
+   The compiler vendor is queried before compiling kernels. This avoids the
+   observed Intel UHD 630 OpenCL compiler crash. NO_INT128 is now a recognized
+   manual option as well. NVIDIA CUDA's long long/literal handling is unchanged.
+
+4. build-windows.py builds either backend from an x64 MSVC Developer Prompt.
+   It generates the bundled kernel sources without requiring bash and links
+   static C/C++ runtimes; the CUDA build also links the CUDA compiler runtimes.
+   CUDA redistributable component files were checked against NVIDIA's official
+   CUDA 13.2.1 manifest. GPU driver libraries remain external requirements.
+
+PRP and LL recurrence formulas, integer NTT moduli, checkpoint/result formats,
+and proof format are unchanged. Read the top-level VALIDATION.txt for the
+platform-specific validation scope, especially Windows CUDA's missing GPU test.

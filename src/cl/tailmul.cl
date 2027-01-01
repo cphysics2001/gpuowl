@@ -12,7 +12,7 @@
 // If L2 striping, process lines output by fftMiddleIn.  fftMiddleIn outputs 16 * MIDDLE tailSquare lines.
 u32 get_line_number(u32 base) {
 #if PFA
-  return pfaTailLine(get_group_id(0), SINGLE_KERNEL);
+  return pfaTailLine(get_group_id(0) + base, SINGLE_KERNEL);
 #endif
   u32 g = get_group_id(0);
 #if !SINGLE_KERNEL
@@ -41,7 +41,7 @@ u32 get_line_number(u32 base) {
   half_size = MIDDLE / 2;                // For base_hi, round odd middles up.
   return g % half_size * WIDTH + base_hi + g / half_size;
 #else
-  return g;
+  return g + base;                 // base: the first group of a split launch (TAIL_SPLIT, see Gpu::replay_one)
 #endif
 }
 
@@ -185,7 +185,7 @@ KERNEL_CAP(G_H) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig smallTrig
   T2 p[NH], q[NH];
 
 #if PFA
-  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -285,7 +285,7 @@ KERNEL_CAP(G_H * 2) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
   T2 u[NH], p[NH];
 
 #if PFA
-  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -339,10 +339,10 @@ KERNEL_CAP(G_H * 2) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, line_u == 0, line_u && bump && me == G_H);
   revLinePfa(lds, u, line_u == 0, bump, false);
 #else
-  revLineOrSelf(lds, u, line_u == 0);
-  revLineOrSelf(lds, p, line_u == 0);
+  revLineOrSelf(lds, u, line_u == 0, true);
+  revLineOrSelf(lds, p, line_u == 0, true);
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, line_u == 0, false);
-  revLineOrSelf(lds, u, line_u == 0);
+  revLineOrSelf(lds, u, line_u == 0, true);
 #endif
 #else
   revCrossLine(lds, u);
@@ -506,7 +506,7 @@ KERNEL_CAP(G_H) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig smallTrig
   F2 p[NH], q[NH];
 
 #if PFA
-  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -603,7 +603,7 @@ KERNEL_CAP(G_H * 2) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
   F2 u[NH], p[NH];
 
 #if PFA
-  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -649,10 +649,10 @@ KERNEL_CAP(G_H * 2) tailMul(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, line_u == 0, line_u && bump && me == G_H);
   revLinePfa(lds, u, line_u == 0, bump, false);
 #else
-  revLineOrSelf(lds, u, line_u == 0);
-  revLineOrSelf(lds, p, line_u == 0);
+  revLineOrSelf(lds, u, line_u == 0, true);
+  revLineOrSelf(lds, p, line_u == 0, true);
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, line_u == 0, false);
-  revLineOrSelf(lds, u, line_u == 0);
+  revLineOrSelf(lds, u, line_u == 0, true);
 #endif
 #else
   revCrossLine(lds, u);
@@ -774,7 +774,7 @@ KERNEL(G_H) tailMulZeroGF31(P(T2) out, CP(T2) in, CP(T2) a, Trig smallTrig) {
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);
 #if SINGLE_WIDE
@@ -844,7 +844,7 @@ KERNEL_CAP(G_H) tailMulGF31(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);
@@ -933,7 +933,7 @@ KERNEL_CAP(G_H * 2) tailMulGF31(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig s
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -945,10 +945,10 @@ KERNEL_CAP(G_H * 2) tailMulGF31(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig s
 #if SINGLE_KERNEL
   // Lines 0 and H/2 are special: they pair with themselves, line 0 is offseted by 1.  They are handled by the same code as the
   // other line pairs (see revLineOrSelf) so the compiler does not size the kernel's registers for a separate line-0 path.
-  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u));
-  revLineOrSelf(lds, p, TAIL_SELF_PAIRED(line_u));
+  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u), true);
+  revLineOrSelf(lds, p, TAIL_SELF_PAIRED(line_u), true);
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, TAIL_SELF_PAIRED(line_u));
-  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u));
+  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u), true);
 #else
   revCrossLine(lds, u);
   revCrossLine(lds, p);
@@ -1071,7 +1071,7 @@ KERNEL(G_H) tailMulZeroGF61(P(T2) out, CP(T2) in, CP(T2) a, Trig smallTrig) {
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);
 #if SINGLE_WIDE
@@ -1141,7 +1141,7 @@ KERNEL_CAP(G_H) tailMulGF61(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig small
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);
@@ -1230,7 +1230,7 @@ KERNEL_CAP(G_H * 2) tailMulGF61(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig s
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -1242,10 +1242,10 @@ KERNEL_CAP(G_H * 2) tailMulGF61(P(T2) out, CP(T2) in, CP(T2) a, u32 base, Trig s
 #if SINGLE_KERNEL
   // Lines 0 and H/2 are special: they pair with themselves, line 0 is offseted by 1.  They are handled by the same code as the
   // other line pairs (see revLineOrSelf) so the compiler does not size the kernel's registers for a separate line-0 path.
-  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u));
-  revLineOrSelf(lds, p, TAIL_SELF_PAIRED(line_u));
+  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u), true);
+  revLineOrSelf(lds, p, TAIL_SELF_PAIRED(line_u), true);
   pairMul(NH/2, u, u + NH/2, p, p + NH/2, trig, TAIL_SELF_PAIRED(line_u));
-  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u));
+  revLineOrSelf(lds, u, TAIL_SELF_PAIRED(line_u), true);
 #else
   revCrossLine(lds, u);
   revCrossLine(lds, p);

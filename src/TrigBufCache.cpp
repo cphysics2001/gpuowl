@@ -1,6 +1,9 @@
 // Copyright Mihai Preda
 
 #include <cstring>
+#include <memory>
+#include <algorithm>
+#include <vector>
 #include "TrigBufCache.h"
 
 enum {
@@ -84,6 +87,13 @@ double2 root1(u32 N, u32 k) {
  
 }
 
+// The same as root1, with cos and sin each rounded to nearest
+static double2 root1Nearest(u32 N, u32 k) {
+  assert(k < N);
+  long double const angle = M_PIl * k / (N / 2);
+  return {double(cosl(angle)), double(sinl(angle))};
+}
+
 // Epsilon value, 2^-250, should have an exact representation as a double.  Used to avoid divide-by-zero in root1over.
 const double epsilon = 5.5271478752604445602472651921923E-76;  // Protect against divide by zero
 
@@ -123,6 +133,35 @@ static double root1cosover(u32 N, u32 k, double over) {
 }
 
 static const constexpr bool LOG_TRIG_ALLOC = false;
+
+// DD_TRIG: the rounding error of a root1 (fancy: root1Fancy) table value hi, i.e. the exact value minus hi.  cos - 1 is computed as
+// -2 sin^2(angle/2), which has no cancellation.
+static double2 root1Lo(u32 N, u32 k, bool fancy, double2 hi) {
+  long double const angle = M_PIl * k / (N / 2);
+  long double const s2 = sinl(angle / 2);
+  long double const c = fancy ? -2 * s2 * s2 : cosl(angle);
+  return {double(c - hi.first), double(sinl(angle) - hi.second)};
+}
+
+// DD_TRIG: the low parts of the tabMul table (the first size entries of genSmallTrigFP64, the original fft_WIDTH/fft_HEIGHT twiddles)
+static vector<double2> genSmallTrigLoFP64(const vector<double2>& tab, u32 size, u32 radix) {
+  u32 const WG = size / radix;
+  vector<double2> lo;
+  for (u32 line = 1; line < radix; ++line) {
+    for (u32 col = 0; col < WG; ++col) {
+      lo.push_back(root1Lo(size, col * line, radix / line >= 8, tab[lo.size()]));
+    }
+  }
+  if (size == 2048 && radix == 8) {
+    for (u32 line = 1; line < 16; ++line) {
+      for (u32 col = 0; col < 16; ++col) {
+        lo.push_back(root1Lo(size, 8 * col * line, false, tab[lo.size()]));
+      }
+    }
+  }
+  lo.resize(size);
+  return lo;
+}
 
 // Interleave two lines of trig values so that AMD GPUs can use global_load_dwordx4 instructions
 static void T2shuffle(u32 size, u32 radix, u32 line, vector<double> &tab) {
@@ -304,6 +343,15 @@ static vector<double2> genMiddleTrigFP64(u32 smallH, u32 middle, u32 width) {
       for (u32 k = 0; k < smallH; ++k) { tab.push_back(root1Fancy(smallH * middle, k)); }
       for (u32 k = 0; k < width; ++k)  { tab.push_back(root1Fancy(middle * width, k)); }
       for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1(width * middle * smallH, k)); }
+    }
+    // For middle variant 2 (MM_CHAIN 2 / MM2_CHAIN 3 in fft-middle.cl) the powers 2..middle-1 of the first two tables' roots.  Built
+    // for every variant:  the middle trig cache does not key on the variant.  Rounded to nearest:  root1's choice for c^2 + s^2 == 1
+    // made this variant measurably less accurate than middle variant 1 (ROEavg 0.260 vs 0.251 at 512:15:512), nearest matches it.
+    for (u32 k = 2; k < middle; ++k) {
+      for (u32 s = 0; s < smallH; ++s) { tab.push_back(root1Nearest(smallH * middle, k * s)); }
+    }
+    for (u32 k = 2; k < middle; ++k) {
+      for (u32 x = 0; x < width; ++x) { tab.push_back(root1Nearest(middle * width, k * x)); }
     }
   }
   return tab;
@@ -524,6 +572,23 @@ static vector<float2> genSmallTrigFP32(u32 size, u32 radix) {
   }
 
   tab.resize(5*size);
+#ifdef CUDA_BACKEND
+  if (size==512 && radix==8) {
+    // Two views of exactly the same FP32 roots in unused, aligned spans
+    // of this table. Rows [0,448) and the two variant-2 tables at
+    // [512,1056) and [1536,2080) keep their original layout.
+    for (unsigned p=0;p<64;++p) {
+      tab[1088+2*p]=tab[p];
+      tab[1089+2*p]=tab[64+p];
+      tab[1216+p]=tab[128+p];
+      for (unsigned k=0;k<4;++k) tab[1280+4*p+k]=tab[(k+3)*64+p];
+    }
+    for (unsigned g=0;g<8;++g) {
+      for (unsigned k=0;k<4;++k) tab[448+4*g+k]=tab[k*64+8*g];
+      for (unsigned k=0;k<3;++k) tab[480+4*g+k]=tab[(k+4)*64+8*g];
+    }
+  }
+#endif
   return tab;
 }
 
@@ -676,6 +741,32 @@ uint2 root1GF31(u32 N, u32 k) {
   return root1GF31(root1N, k);
 }
 
+// A GF31 twiddle b (reduced) times 2, as the GF31 trig tables store it for cmulScaled (math.cl)
+static uint2 rawTwiddle31(uint2 b) {
+  auto twice=[](u32 x) { return 2u*(x-(x>0x3fffffffu?0x7fffffffu:0u)); };
+  return {twice(b.first),twice(b.second)};
+}
+
+static uint2 centeredGF31(uint2 b) {
+  constexpr u32 p=0x7fffffff;
+  auto ev=[](u32 x) {
+    constexpr u32 m=0x7fffffff;
+    if (x>=m) x-=m;
+    return x-(x&1u)*m;
+  };
+  return uint2{ev(b.first+p-b.second),ev(b.first+b.second)};
+}
+
+// The inverse of the sum/difference map applied to two even
+// representatives gives same-parity signed coordinates in a diamond.
+static uint2 evenTwiddle31(uint2 b) {
+  const auto z=centeredGF31(b);
+  const int64_t a=int32_t(z.first),c=int32_t(z.second);
+  return {u32((a+c)/2),u32((c-a)/2)};
+}
+
+static uint2 scaledGF31(uint2 b) { return uint2{2 * b.first, 2 * b.second}; }
+
 static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
   u32 const WG = size / radix;
   vector<uint2> tab;
@@ -714,7 +805,10 @@ static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
     }
   }
 
-  tab.resize(size);
+  // Second half:  each twiddle above times 2 (see cmulScaled in math.cl), read on AMD by tabMul, tabMul16 and tabMul8_4a/b
+  u32 const n = tab.size();
+  tab.resize(2 * size);
+  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledGF31(tab[k]); }
   return tab;
 }
 
@@ -810,6 +904,9 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1mw, k)); }
     GF31 const root1wmh = GF31::root_one(width * middle * smallH);
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF31(root1wmh, k)); }
+    // Then the middleMul and middleMul2 twiddles (the first smallH * (middle - 1) + width entries) times 2, read on AMD by cmulScaled
+    u32 const n = smallH * (middle - 1) + width;
+    for (u32 k = 0; k < n; ++k) { tab.push_back(scaledGF31(tab[k])); }
   }
   return tab;
 }
@@ -911,6 +1008,16 @@ ulong2 root1GF61(u32 N, u32 k) {
   return root1GF61(root1N, k);
 }
 
+// The scaled terms of a GF61 twiddle b that the GF61 trig tables store for cmulScaled (math.cl):  4 times cmul's Karatsuba terms reduced,
+// (4 ((b.y - b.x) mod M61), 4 ((-b.x - b.y) mod M61)), and (4 b.x, 0).  All below 2^63.
+static u64 reduceM61(u64 a) { u64 const M61 = (u64(1) << 61) - 1; return a >= M61 ? a - M61 : a; }
+static ulong2 scaledKaratsubaGF61(ulong2 b) {
+  u64 const M61 = (u64(1) << 61) - 1;
+  u64 const bx = reduceM61(b.first), by = reduceM61(b.second);
+  return ulong2{4 * reduceM61(by + M61 - bx), 4 * reduceM61(2 * M61 - reduceM61(bx + by))};
+}
+static ulong2 scaledXGF61(ulong2 b) { return ulong2{4 * reduceM61(b.first), 0}; }
+
 static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix) {
   u32 const WG = size / radix;
   vector<ulong2> tab;
@@ -949,7 +1056,11 @@ static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix) {
     }
   }
 
-  tab.resize(size);
+  // Second and third part (size entries each):  for each twiddle b above, its scaled Karatsuba terms and its scaled b.x, read on AMD by
+  // cmulScaled (tabMul, tabMul16, tabMul8_4a/b)
+  u32 const n = tab.size();
+  tab.resize(3 * size);
+  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledKaratsubaGF61(tab[k]); tab[2 * size + k] = scaledXGF61(tab[k]); }
   return tab;
 }
 
@@ -1062,6 +1173,11 @@ static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width) {
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF61(root1mw, k)); }
     GF61 const root1wmh = GF61::root_one(width * middle * smallH);
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF61(root1wmh, k)); }
+    // Then the scaled Karatsuba terms and the scaled b.x of the middleMul and middleMul2 twiddles (the first smallH * (middle - 1) + width
+    // entries), read on AMD by cmulScaled (not at MIDDLE >= 16 with INPLACE=0, see MIDDLE_SCALED61)
+    u32 const n = smallH * (middle - 1) + width;
+    for (u32 k = 0; k < n; ++k) { tab.push_back(scaledKaratsubaGF61(tab[k])); }
+    for (u32 k = 0; k < n; ++k) { tab.push_back(scaledXGF61(tab[k])); }
   }
   return tab;
 }
@@ -1071,18 +1187,23 @@ static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width) {
 /*  Build all the needed trig values into one big buffer  */
 /**********************************************************/
 
-static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix) {
+static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix, bool ddTrig) {
   vector<double2> tab;
   size_t tabsize;
 
   if (fft.FFT_FP64) {
     tab = genSmallTrigFP64(size, radix);
-    tab.resize(SMALLTRIG_FP64_SIZE(size, 0, 0, 0));
+    tab.resize(SMALLTRIG_FP64_SIZE(size, 0, 0, 0, 0));
+    // DD_TRIG (FP64-only FFTs): the low parts of the tabMul twiddles follow, at 5 * size (see tabMul in fftbase.cl)
+    if (ddTrig) {
+      vector<double2> const lo = genSmallTrigLoFP64(tab, size, radix);
+      tab.insert(tab.end(), lo.begin(), lo.end());
+    }
   }
 
   if (fft.FFT_FP32) {
     vector<float2> tab1 = genSmallTrigFP32(size, radix);
-    tab1.resize(SMALLTRIG_FP32_SIZE(size, 0, 0, 0));
+    tab1.resize(SMALLTRIG_FP32_SIZE(size, 0, 0, 0, 0));
     // Append tab1 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab1.size() / 2);
@@ -1091,7 +1212,16 @@ static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix) {
 
   if (fft.NTT_GF31) {
     vector<uint2> tab2 = genSmallTrigGF31(size, radix);
-    tab2.resize(SMALLTRIG_GF31_SIZE(size, 0, 0, 0));
+    tab2.resize(SMALLTRIG_GF31_SIZE(size, 0, 0, 0, 0));
+    if(size==512 && radix==8) {
+      size_t const off=SMALLTRIG_GF31_BASE(size, 0, 0, 0, 0);
+      for(size_t k=0;k<7*64;++k) {
+        auto b=tab2[k];tab2[off+k]={2*b.first,2*b.second};
+        tab2[off+512+k]=centeredGF31(b);
+        tab2[off+1024+k]=rawTwiddle31(b);
+        tab2[off+1536+k]=evenTwiddle31(b);
+      }
+    }
     // Append tab2 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab2.size() / 2);
@@ -1100,7 +1230,108 @@ static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix) {
 
   if (fft.NTT_GF61) {
     vector<ulong2> tab3 = genSmallTrigGF61(size, radix);
-    tab3.resize(SMALLTRIG_GF61_SIZE(size, 0, 0, 0));
+    tab3.resize(SMALLTRIG_GF61_SIZE(size, 0, 0, 0, 0));
+    // Append independently of runtime flags: identical allocations/cache keys.
+    // Preserve all original offsets (including PFA tail tables).
+    if(size==512 && radix==8) {
+      size_t const off=tab3.size();u64 const q=(u64(1)<<61)-1;
+      tab3.resize(off+2464+2*448);
+      for(size_t k=0;k<7*64;++k) {
+        auto b=tab3[k];u64 bx=b.first%q,by=b.second%q;
+        tab3[off+k]={8*((by+q-bx)%q),8*((2*q-bx-by)%q)};
+        tab3[off+7*64+k]={8*bx,0};
+        // Extra tightly packed scalar coefficients; previous layouts stay intact.
+        if(k&1) tab3[off+2*7*64+k/2].second=8*bx;
+        else tab3[off+2*7*64+k/2].first=8*bx;
+      }
+      // A 31+30-bit data split and a 30+31-bit coefficient split.
+      // Each root has several equivalent representations. Pick a pair
+      // with tight joint bounds on the two outputs of the next butterfly.
+      struct Root367 { i64 s,t,u,v,lo[2],hi[2]; };
+      constexpr i64 p367=(1ll<<61)-1, edge367=2*p367-(1ll<<35);
+      auto choices367=[&](ulong2 w) {
+        vector<Root367> out;
+        auto limb=[](u64 z){
+          vector<std::pair<i64,i64>> a;
+          // Add dx*(2^30 - 2^30) and dy*(2^61 - 1) to the value.
+          for(i64 dx:{-1,0,1})for(i64 dy:{-1,0,1}) {
+            i64 s=i64(z&0x3fffffffull)+dx*(1ll<<30)-dy;
+            i64 t=i64(z>>30)-dx+dy*(1ll<<31);
+            if(2*s>=INT32_MIN && 2*s<=INT32_MAX && t>=INT32_MIN && t<=INT32_MAX)
+              a.emplace_back(s,t);
+          }
+          return a;
+        };
+        for(auto [s,t]:limb(w.first%q))for(auto [u,v]:limb(w.second%q)) {
+          if(std::abs(s)+std::abs(u)>=(1ll<<30) || std::abs(t)+std::abs(v)>=(1ll<<31))continue;
+          Root367 r{s,t,u,v,{0,0},{0,0}};
+          constexpr i64 A=(1ll<<31)-1,H=1ll<<30;
+          for(int k=0;k<2;k++){
+            for(i64 z:{A*s,H*t,(k?1:-1)*A*u,(k?1:-1)*H*v}){
+              if(z<0)r.lo[k]+=z;else r.hi[k]+=z;
+            }
+          }
+          out.push_back(r);
+        }
+        return out;
+      };
+      auto store367=[&](size_t k,Root367 r){
+        auto pack=[](i64 x,i64 y){return u64(u32(2*x))|(u64(u32(y))<<32);};
+        tab3[off+1120+k]={pack(r.s-r.u,r.t-r.v),pack(r.s+r.u,r.t+r.v)};
+        auto& e=tab3[off+1568+(k>>1)];
+        (k&1 ? e.second : e.first)=pack(r.u,r.v);
+      };
+      for(size_t j=0;j<448;j+=64)for(size_t id=0;id<32;id++) {
+        size_t a=j+id,b=a+32;
+        auto left=choices367(tab3[a]),right=choices367(tab3[b]);
+        i64 best=edge367;
+        for(auto x:left)for(auto y:right) {
+          i64 m=0;
+          for(int k=0;k<2;++k) {
+            m=std::max(m,-x.lo[k]-y.lo[k]); m=std::max(m,x.hi[k]+y.hi[k]);
+            m=std::max(m,x.hi[k]-y.lo[k]); m=std::max(m,y.hi[k]-x.lo[k]);
+          }
+          if(m<best){best=m;store367(a,x);store367(b,y);}
+        }
+        if(best==edge367)throw "unbounded radix-8 pair";
+      }
+      // Each height pass multiplies data and roots by 2^31. Thus
+      // the stage scale is 2^62=2. Use the same table for both passes.
+      {
+        const size_t shift=31, base=1792, step=448;
+        auto rotate=[&](u64 z){return ((z<<shift)&q)+(z>>(61-shift));};
+        auto options=[&](size_t k){
+          const auto a=tab3[k];
+          return choices367({rotate(a.first),rotate(a.second)});
+        };
+        auto put=[&](size_t pos,Root367 r){
+          auto pack=[](i64 x,i64 y){return u64(u32(2*x))|(u64(u32(y))<<32);};
+          size_t k=pos;
+          tab3[off+base+k]={pack(r.s-r.u,r.t-r.v),pack(r.s+r.u,r.t+r.v)};
+          auto& e=tab3[off+base+step+(k>>1)];
+          (k&1?e.second:e.first)=pack(r.u,r.v);
+          // Wide twiddles carry both s and 2*s, so two signed
+          // shifts disappear from each complex product. Keep the
+          // compact block too for mixed and reference transforms.
+          tab3[off+2464+2*k]=tab3[off+base+k];
+          tab3[off+2464+2*k+1]={pack(r.u,r.v),
+            u32(r.s-r.u)|(u64(u32(r.s+r.u))<<32)};
+        };
+        for(size_t j=0;j<448;j+=64)for(size_t id=0;id<32;++id) {
+          size_t a=j+id,b=a+32;
+          i64 best=edge367;
+          for(auto x:options(a))for(auto y:options(b)) {
+            i64 m=0;
+            for(int k=0;k<2;k++){
+              m=std::max(m,std::max(-x.lo[k],x.hi[k])+std::max(-y.lo[k],y.hi[k]));
+            }
+            if(m<best){best=m;put(a,x);put(b,y);}
+          }
+          if(best==edge367)throw "unbounded coupled radix-8 pair";
+        }
+      }
+    }
+
     // Append tab3 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab3.size());
@@ -1110,6 +1341,12 @@ static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix) {
   return tab;
 }
 
+// Low 17 key bits describe the active fields and trig formats. Bit
+// 17 belongs to the DD table. Keep the folded tail distinct in both
+// width and height lookups, including a tune measuring both variants.
+static u32 pairedTailKey(Args *args) {
+  return ((args->value("PAIR612",0) & 1056)==1056) ? ((1u<<18) | ((u32(args->value("PAIR612",0)>>13)&3u)<<19)) : 0u;
+}
 static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
   vector<double2> tab;
   size_t tabsize;
@@ -1131,6 +1368,15 @@ static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u
   if (fft.NTT_GF31) {
     vector<uint2> tab2 = genSmallTrigComboGF31(args, width, middle, size, radix, tail_single_wide);
     tab2.resize(SMALLTRIGCOMBO_GF31_SIZE(width, middle, size, radix));
+    if(size==512 && radix==8) {
+      size_t const off=SMALLTRIGCOMBO_GF31_BASE(width, middle, size, radix);
+      for(size_t k=0;k<7*64;++k) {
+        auto b=tab2[k];tab2[off+k]={2*b.first,2*b.second};
+        tab2[off+512+k]=centeredGF31(b);
+        tab2[off+1024+k]=rawTwiddle31(b);
+        tab2[off+1536+k]=evenTwiddle31(b);
+      }
+    }
     // Append tab2 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab2.size() / 2);
@@ -1140,6 +1386,144 @@ static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u
   if (fft.NTT_GF61) {
     vector<ulong2> tab3 = genSmallTrigComboGF61(args, width, middle, size, radix, tail_single_wide);
     tab3.resize(SMALLTRIGCOMBO_GF61_SIZE(width, middle, size, radix));
+    // Append independently of runtime flags: identical allocations/cache keys.
+    // Preserve all original offsets (including PFA tail tables).
+    if(size==512 && radix==8) {
+      size_t const off=tab3.size();u64 const q=(u64(1)<<61)-1;
+      tab3.resize(off+2464+2*448);
+      for(size_t k=0;k<7*64;++k) {
+        auto b=tab3[k];u64 bx=b.first%q,by=b.second%q;
+        tab3[off+k]={8*((by+q-bx)%q),8*((2*q-bx-by)%q)};
+        tab3[off+7*64+k]={8*bx,0};
+        // Extra tightly packed scalar coefficients; previous layouts stay intact.
+        if(k&1) tab3[off+2*7*64+k/2].second=8*bx;
+        else tab3[off+2*7*64+k/2].first=8*bx;
+      }
+      // A 31+30-bit data split and a 30+31-bit coefficient split.
+      // Each root has several equivalent representations. Pick a pair
+      // with tight joint bounds on the two outputs of the next butterfly.
+      struct Root367 { i64 s,t,u,v,lo[2],hi[2]; };
+      constexpr i64 p367=(1ll<<61)-1, edge367=2*p367-(1ll<<35);
+      auto choices367=[&](ulong2 w) {
+        vector<Root367> out;
+        auto limb=[](u64 z){
+          vector<std::pair<i64,i64>> a;
+          // Add dx*(2^30 - 2^30) and dy*(2^61 - 1) to the value.
+          for(i64 dx:{-1,0,1})for(i64 dy:{-1,0,1}) {
+            i64 s=i64(z&0x3fffffffull)+dx*(1ll<<30)-dy;
+            i64 t=i64(z>>30)-dx+dy*(1ll<<31);
+            if(2*s>=INT32_MIN && 2*s<=INT32_MAX && t>=INT32_MIN && t<=INT32_MAX)
+              a.emplace_back(s,t);
+          }
+          return a;
+        };
+        for(auto [s,t]:limb(w.first%q))for(auto [u,v]:limb(w.second%q)) {
+          if(std::abs(s)+std::abs(u)>=(1ll<<30) || std::abs(t)+std::abs(v)>=(1ll<<31))continue;
+          Root367 r{s,t,u,v,{0,0},{0,0}};
+          constexpr i64 A=(1ll<<31)-1,H=1ll<<30;
+          for(int k=0;k<2;k++){
+            for(i64 z:{A*s,H*t,(k?1:-1)*A*u,(k?1:-1)*H*v}){
+              if(z<0)r.lo[k]+=z;else r.hi[k]+=z;
+            }
+          }
+          out.push_back(r);
+        }
+        return out;
+      };
+      auto store367=[&](size_t k,Root367 r){
+        auto pack=[](i64 x,i64 y){return u64(u32(2*x))|(u64(u32(y))<<32);};
+        tab3[off+1120+k]={pack(r.s-r.u,r.t-r.v),pack(r.s+r.u,r.t+r.v)};
+        auto& e=tab3[off+1568+(k>>1)];
+        (k&1 ? e.second : e.first)=pack(r.u,r.v);
+      };
+      for(size_t j=0;j<448;j+=64)for(size_t id=0;id<32;id++) {
+        size_t a=j+id,b=a+32;
+        auto left=choices367(tab3[a]),right=choices367(tab3[b]);
+        i64 best=edge367;
+        for(auto x:left)for(auto y:right) {
+          i64 m=0;
+          for(int k=0;k<2;++k) {
+            m=std::max(m,-x.lo[k]-y.lo[k]); m=std::max(m,x.hi[k]+y.hi[k]);
+            m=std::max(m,x.hi[k]-y.lo[k]); m=std::max(m,y.hi[k]-x.lo[k]);
+          }
+          if(m<best){best=m;store367(a,x);store367(b,y);}
+        }
+        if(best==edge367)throw "unbounded radix-8 pair";
+      }
+      // Each height pass multiplies data and roots by 2^31. Thus
+      // the stage scale is 2^62=2. Use the same table for both passes.
+      {
+        const size_t shift=31, base=1792, step=448;
+        auto rotate=[&](u64 z){return ((z<<shift)&q)+(z>>(61-shift));};
+        auto options=[&](size_t k){
+          const auto a=tab3[k];
+          return choices367({rotate(a.first),rotate(a.second)});
+        };
+        auto put=[&](size_t pos,Root367 r){
+          auto pack=[](i64 x,i64 y){return u64(u32(2*x))|(u64(u32(y))<<32);};
+          size_t k=pos;
+          tab3[off+base+k]={pack(r.s-r.u,r.t-r.v),pack(r.s+r.u,r.t+r.v)};
+          auto& e=tab3[off+base+step+(k>>1)];
+          (k&1?e.second:e.first)=pack(r.u,r.v);
+          // Wide twiddles carry both s and 2*s, so two signed
+          // shifts disappear from each complex product. Keep the
+          // compact block too for mixed and reference transforms.
+          tab3[off+2464+2*k]=tab3[off+base+k];
+          tab3[off+2464+2*k+1]={pack(r.u,r.v),
+            u32(r.s-r.u)|(u64(u32(r.s+r.u))<<32)};
+        };
+        for(size_t j=0;j<448;j+=64)for(size_t id=0;id<32;++id) {
+          size_t a=j+id,b=a+32;
+          i64 best=edge367;
+          for(auto x:options(a))for(auto y:options(b)) {
+            i64 m=0;
+            for(int k=0;k<2;k++){
+              m=std::max(m,std::max(-x.lo[k],x.hi[k])+std::max(-y.lo[k],y.hi[k]));
+            }
+            if(m<best){best=m;put(a,x);put(b,y);}
+          }
+          if(best==edge367)throw "unbounded coupled radix-8 pair";
+        }
+      }
+    }
+
+    // The PFA table has a common column and two factors per line.
+    // Preserve the original table for other operations. The optional
+    // fused square can read a pre-split product for each lane instead.
+    if(pairedTailKey(args)) {
+      if(size!=512 || radix!=8 || width!=512 || tail_single_wide ||
+         args->value("TAIL_TRIGS61",0)!=1 || !(middle==6 || middle==7 || middle==9))
+        throw "Folded GF61 tail requires a two-line PFA transform";
+      const u32 odd=(middle==6?3:middle),rows=width*middle+2*odd;
+      const u32 off=tab3.size();
+      if(off!=SMALLTRIGCOMBO_GF61_SIZE(width,middle,size,radix)+3360u ||
+         1536u+64u+rows>off-3360u)throw "Unexpected PFA tail table bounds";
+      const unsigned shift=(unsigned(args->value("PAIR612",0))>>13)&3u;
+      auto packed=[shift](u64 z) {
+        // Keep z canonical before *and* after scaling. At scale 8
+        // even the unsigned product is still strictly below 2^64.
+        constexpr u64 prime=(1ull<<61)-1;
+        if(shift)z=((z%prime)<<shift)%prime;
+        constexpr i64 H=1ll<<30;
+        i64 h=(z+H/2)>>30;
+        const i64 k=(h+H)>>31,s=i64(z)-h*H+k;
+        h-=k*(1ll<<31);
+        if(s<=-H/2+8 || s>=H/2-8 || h<=-H+8 || h>=H-8)
+           throw "Split GF61 tail coefficient outside bound";
+        return u64(u32(s))|(u64(u32(h))<<32);
+      };
+      auto at=[&](u32 k){const auto v=tab3.at(1536+k);return GF61(v.first,v.second);};
+      tab3.resize(off+rows*64);
+      for(u32 n=0;n<rows;n++) {
+        const auto y=at(64+n);
+        for(u32 m=0;m<64;m++) {
+          const auto v=y.mul(at(m));
+          if(m==0 && n%(width*middle/odd+2)==0 && v.s1().get()!=0)
+            throw "PFA self-pair should be real";
+          tab3[off+n*64+m]={packed(v.s0().get()),packed(v.s1().get())};
+        }
+      }
+    }
     // Append tab3 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab3.size());
@@ -1165,17 +1549,130 @@ static vector<T2> genPfaMiddleTrigFP(u32 smallH, u32 middle, u32 width, Root roo
   return tab;
 }
 
-static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 width) {
+// The middle DFT starts at fixed x,y and has eight elements.
+// Choose c=11 and write y=(y%32+32*c)+32*(floor(y/32)-c).
+// For each y,j the right factor exponent /32 is (floor(y/32)-c)*x+16*j*y.
+// Pack length-512 arithmetic progressions in the same aligned residue class
+// by merging intersecting windows. Each offset fits a 16-bit count of four roots.
+namespace splitWindow {
+static constexpr unsigned kCount=196608;
+struct Layout {
+  unsigned a[131072],b[kCount],used=0;
+  unsigned short index[512][8];
+  static unsigned addr(unsigned x,unsigned y){return (x>>1)*4+(y&30)*512+(y&1)*2+(x&1);}
+  Layout(){
+    constexpr unsigned empty=~0u;
+    std::fill_n(a,131072,empty);
+    std::fill_n(b,kCount,empty);
+    for(unsigned k=0;k<8;k++)for(unsigned y=0;y<32;y++)for(unsigned x=0;x<512;x++){
+      unsigned q=k*16384+addr(x,y);
+      if(q>=131072 || a[q]!=empty)throw "A index";
+      a[q]=(512*k+y+352)*x;
+    }
+    struct Row {int group,start,y,j;};
+    for(int i=0;i<16;i++){
+      const int r=i-11;
+      std::vector<Row> rows;
+      for(int y=i*32;y<(i+1)*32;y++)for(int j=0;j<8;j++){
+        int base=16*j*y;
+        int group=r?base%(4*std::abs(r)):base;
+        rows.push_back({group,r?(base-group)/r:0,y,j});
+      }
+      std::sort(rows.begin(),rows.end(),[](const Row& x,const Row& y){
+        return x.group==y.group ? x.start<y.start : x.group<y.group;
+      });
+      int lastGroup=-1,shift=0;
+      for(const Row& row:rows){
+        if(row.group!=lastGroup || shift+row.start>int(used)){
+          shift=int(used)-row.start;
+          lastGroup=row.group;
+        }
+        unsigned first=shift+row.start;
+        unsigned width=r?512:4;
+        if(first+width>kCount || (first&3))throw "B offset";
+        index[row.y][row.j]=static_cast<unsigned short>(first/4);
+        for(unsigned x=0;x<width;x++){
+          unsigned power=(r*int(x)+16*row.j*row.y)&65535;
+          if(b[first+x]!=empty && b[first+x]!=power)throw "B collision";
+          b[first+x]=power;
+        }
+        used=std::max(used,first+width);
+      }
+    }
+    if(std::find(b,b+used,empty)!=b+used)throw "B gap";
+    std::fill(b+used,b+kCount,0u);
+  }
+};
+}
+
+template <class Field, class Pair, class Encode>
+static void fillSplitWindows(Pair* dest,const Field& root,Encode encode) {
+  static const auto layout=std::make_unique<const splitWindow::Layout>();
+  auto &t=*layout;
+  for(u32 k=0;k<8;k++)for(u32 s=0;s<32;s++) {
+    Field step=root.pow(512*k+s+352),v(1,0);
+    for(u32 x=0;x<512;x++,v=v.mul(step))
+      dest[16384*k+splitWindow::Layout::addr(x,s)]=encode(v);
+  }
+  std::vector<Pair> mid(65536);
+  Field step=root.pow(32),v(1,0);
+  for(u32 k=0;k<65536;k++,v=v.mul(step))mid[k]=encode(v);
+  for(u32 k=0;k<splitWindow::kCount;k++)dest[131072+k]=mid[t.b[k]];
+  static_assert(sizeof(t.index)==8192);
+  std::memcpy(static_cast<void*>(dest+327680),t.index,sizeof(t.index));
+}
+
+static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 width, u32 layout388) {
+  const bool phase790=(layout388&(1u<<22))!=0;
+  if(phase790&&(smallH!=512||width!=512||middle!=6||!(layout388&15u)||
+      (layout388&15u)>3||((layout388>>12)&255)!=23))throw "Six-row phase";
+  const u32 phase792=(layout388>>27)&15;
+  const u32 share=(layout388>>20)&3;
+  if(phase792 && (share!=1 || !(phase792&1)))throw "Raw nonary root";
+  const u32 short768=(layout388>>25)&3;
+  layout388&=0xfffffu;
+  if(share && (share>3 || middle!=9 || smallH!=512 || width!=512 || layout388!=16u))
+    throw "Shared middle scale";
+  const bool windows=(layout388&2048u)!=0;
+  const u32 cube385=layout388&15u, compact388=layout388&16u;
+  const bool rawMiddle61=(layout388&128u)!=0;
+  // The scale appears twice before squaring and once after it.
+  // With 2^61=1, the total exponents are 31+3*10 for radix 6,
+  // 3*31+24+3*22 for radix 9, and 3*31+14+3*5 for radix 7.
+  // The forward odd edge of radix 6 uses a separate 2^30 rotation.
+  const u32 scaleBits=middle==6?10:middle==9?22:5;
+  if(rawMiddle61 && (!(layout388&64u) ||
+       (middle==6 ? cube385!=1 : (cube385!=middle || (middle!=7 && middle!=9))) ||
+       (3*scaleBits+(middle==6?31:93+(middle==9?24:14)))%61!=0))
+    throw "Invalid middle scaling";
+  // S' = S / 4 cancels the factor 4 from each height transform.
+  // The paired square is quadratic, so the net factor is (4/4)^3.
+  auto for401=[&](u64 s) -> u64 {
+    if(!(layout388&32u))return s;
+    if(!cube385)throw "Raw height requires private weights";
+    const u64 t=(s>>2)+((s&3)<<59);
+    if(pfaMulMod(61,t,4)!=s)throw "401 normalization";
+    // Width inverse gains 4. The two-bit change to its angle adds
+    // another factor 4. Correct the product by multiplying each of
+    // the three middle coefficients by 2^19: 16 * (2^19)^3 = 2^61.
+    if(layout388&64u) {
+      const u64 u=pfaMulMod(61,t,1ull<<19);
+      if(pfaMulMod(61,16,pfaMulMod(61,u,pfaMulMod(61,u,u)))!=
+         pfaMulMod(61,t,pfaMulMod(61,t,t)))throw "408 normalization";
+      return rawMiddle61 ? pfaMulMod(61,u,1ull<<scaleBits) : u;
+    }
+    return t;
+  };
   vector<double2> tab;
   size_t tabsize;
 
   if (fft.FFT_FP64) {
-    tab = fft.shape.isPfa() ? genPfaMiddleTrigFP<double2>(smallH, middle, width, root1) : genMiddleTrigFP64(smallH, middle, width);
+    tab = fft.isPfa() ? genPfaMiddleTrigFP<double2>(smallH, middle, width, root1) : genMiddleTrigFP64(smallH, middle, width);
     tab.resize(MIDDLETRIG_FP64_SIZE(width, middle, smallH));
   }
 
   if (fft.FFT_FP32) {
-    vector<float2> tab1 = fft.shape.isPfa() ? genPfaMiddleTrigFP<float2>(smallH, middle, width, root1FP32) : genMiddleTrigFP32(smallH, middle, width);
+    vector<float2> tab1 = fft.isPfa() ? genPfaMiddleTrigFP<float2>(smallH, middle, width, root1FP32) : genMiddleTrigFP32(smallH, middle, width);
     tab1.resize(MIDDLETRIG_FP32_SIZE(width, middle, smallH));
     // Append tab1 to tab
     tabsize = tab.size();
@@ -1186,6 +1683,29 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
   if (fft.NTT_GF31) {
     vector<uint2> tab2 = genMiddleTrigGF31(smallH, middle, width);
     tab2.resize(MIDDLETRIG_GF31_SIZE(width, middle, smallH));
+    if(width==512 && smallH==512 && (middle==7 || middle==6)){
+      u32 const m2=middle & -middle, bh=smallH*m2, radix=middle/m2;
+
+      size_t const off=MIDDLETRIG_GF31_BASE(width,middle,smallH),count=size_t(width)*bh;
+      vector<uint2> values(count);GF31 const step=GF31::root_one(count);GF31 current(1,0);
+      for(size_t k=0;k<count;++k){values[k]={current.s0().get(),current.s1().get()};current=current.mul(step);}
+      u32 const inv=pfaPowMod(31,radix,(u64(1)<<31)-3);
+      for(u32 y=0;y<bh;++y)for(u32 x=0;x<width;++x){
+        size_t const k=size_t(y)*width+x, i=size_t(x)*bh+y;auto a=values[size_t(x)*y];
+        tab2[off+k]=a;tab2[off+count+i]={u32(pfaMulMod(31,a.first,inv)),u32(pfaMulMod(31,a.second,inv))};
+        if(middle==6) {
+          const size_t addr=off+5*count/2;
+          tab2[addr+k]=evenTwiddle31(a);
+          tab2[addr+count+i]=evenTwiddle31(tab2[off+count+i]);
+          if(x==0&&y<smallH)tab2[addr+2*count+y]=evenTwiddle31(tab2[bh+y]);
+        }
+      }
+      for(size_t k=0;k<count/4;++k){
+        auto a=values[k];tab2[off+2*count+k]=a;
+        tab2[off+2*count+count/4+k]={u32(pfaMulMod(31,a.first,inv)),u32(pfaMulMod(31,a.second,inv))};
+      }
+    }
+
     // Append tab2 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab2.size() / 2);
@@ -1195,10 +1715,245 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
   if (fft.NTT_GF61) {
     vector<ulong2> tab3 = genMiddleTrigGF61(smallH, middle, width);
     tab3.resize(MIDDLETRIG_GF61_SIZE(width, middle, smallH));
+    if(layout388&256u) {
+      if(width!=512 || smallH!=512 || middle!=8 || (layout388&~3584u)!=256u)
+        throw "Invalid split twiddle table";
+      // A and B encode the two sides of the power-of-two middle DFT.
+      const size_t off=tab3.size();
+      if(off!=12800)throw "Split table offset";
+      tab3.resize(off+(windows?328192:196608));
+      const u64 P=(1ull<<61)-1;
+      auto encode=[P](u64 n)->u64 {
+        const i64 z=n>P/2 ? i64(n)-i64(P):i64(n);
+        const i64 hi=(z+(1ll<<29))>>30,lo=z-hi*(1ll<<30);
+        if(hi<-(1ll<<30)||hi>(1ll<<30)||lo<-(1ll<<29)||lo>=(1ll<<29))
+          throw "Twiddle limb overflow";
+        return u64(u32(2*lo))|(u64(u32(hi))<<32);
+      };
+      auto pack=[&](const GF61& z)->ulong2 {
+        u64 a=encode(z.s0().get()),b=encode(z.s1().get());
+        // Needed by the optional three-product code. For this root set
+        // the sum and difference of high limbs both fit a signed int.
+        const i64 s=i32(a>>32),t=i32(b>>32);
+        if(std::abs(s+t)>2147483647 || std::abs(s-t)>2147483647)
+          throw "Split table sum out of range";
+        return {a,b};
+      };
+      GF61 root=GF61::root_one(2097152);
+      if(windows)fillSplitWindows(tab3.data()+off,root,pack);
+      else {
+        for(u32 j=0;j<8;j++) for(u32 y=0;y<32;y++) {
+          GF61 step=root.pow(j*512+y),v(1,0);
+          for(u32 x=0;x<512;x++,v=v.mul(step))tab3[off+(j*32+y)*512+x]=pack(v);
+        }
+        GF61 step=root.pow(32),v(1,0);
+        for(u32 z=0;z<65536;z++,v=v.mul(step)) tab3[off+131072+z]=pack(v);
+      }
+    }
+    // Research tables are present regardless of runtime mode, so the existing
+    // offsets remain valid. The private F61 layout is keyed separately.
+    if (width==512 && smallH==512 && (middle==7 || middle==6 || middle==9)) {
+      u32 const m2=middle & -middle, bh=smallH*m2, radix=middle/m2;
+
+      size_t const off=tab3.size(), count=size_t(width)*bh;
+      vector<ulong2> values(count);
+      GF61 const step=GF61::root_one(count);GF61 current(1,0);
+      for(size_t k=0;k<count;++k){values[k]={current.s0().get(),current.s1().get()};current=current.mul(step);}
+      u64 const mod=(u64(1)<<61)-1,inv=pfaPowMod(61,radix,mod-2);
+      tab3.resize(off+4*count+count/2+(middle==6?count:0));
+      for(size_t k=0;k<count/4;++k){
+        auto a=values[k];tab3[off+4*count+k]=a;
+        tab3[off+4*count+count/4+k]={pfaMulMod(61,a.first,inv),pfaMulMod(61,a.second,inv)};
+      }
+      for(u32 y=0;y<bh;++y)for(u32 x=0;x<width;++x){
+        size_t const k=size_t(y)*width+x, i=size_t(x)*bh+y;auto a=values[size_t(x)*y];
+        ulong2 b={pfaMulMod(61,a.first,inv),pfaMulMod(61,a.second,inv)};
+        if(middle==6)tab3[off+4*count+count/2+k]={(2*a.first)%mod,(2*a.second)%mod};
+        tab3[off+k]=a;tab3[off+count+i]=b;
+        tab3[off+2*count+k]={8*((a.second+mod-a.first)%mod),8*((2*mod-a.second-a.first)%mod)};
+        tab3[off+3*count+i]={8*((b.second+mod-b.first)%mod),8*((2*mod-b.second-b.first)%mod)};
+      }
+      if (middle==6 && smallH==512 && width==512) {
+        const auto offset=off+5*count+count/2;
+        const size_t span385=cube385==4?count/2:cube385==5?count/4:cube385==6?count+count/2:cube385?count:2*count;
+        tab3.resize(offset+span385+(rawMiddle61?1024:512));
+        auto rep354=[&](ulong2 a){
+          auto split354=[&](u64 v){
+            const i64 z=i64((v+mod/2+(1ull<<29))%mod)-i64(mod/2)-(1ll<<29);
+            const i64 s=i64(u64(z+(1ll<<29))&0x3fffffffull)-(1ll<<29);
+            return std::pair<i64,i64>(2*s,(z-s)>>30);
+          };
+          auto [s,t]=split354(a.first);
+          auto [u,v]=split354(a.second);
+          for(i64 z:{s,t,u,v,s+u,t+v,s-u,t-v}) if(z>INT32_MAX||z<INT32_MIN) throw "354 input";
+          return ulong2{u32(s)|(u64(u32(t))<<32),u32(u)|(u64(u32(v))<<32)};
+        };
+        if(cube385){
+          // MI and MO normally use 2*w and w/3. S^3=4/3 makes
+          // (S/2)^2 * (3*S)=1 through the homogeneous square.
+          // S is real, so the real-pair involution commutes with it.
+          // A single middle coefficient acts with multiplicity
+          // three.  3*20=-1 modulo 61, so 2^(20d) supplies the
+          // inverse d-bit normalization across this private square.
+          const u32 d=layout388>>12;
+          if(d && (compact388 || rawMiddle61 || d<21 || d>25 || (layout388&0xff0u)))
+            throw "Invalid six-row shared root phase";
+          const u64 base=compact388?1553767704269081070ull:579767354064697174ull;
+          const u64 S=d?pfaMulMod(61,base,1ull<<((20*d)%61)):base;
+          const u64 A=compact388?3ull<<21:3ull<<d;
+          if(pfaMulMod(61,pfaMulMod(61,S,S),pfaMulMod(61,A,S))!=4)throw "385 scale";
+          auto coeff=[&](size_t t){
+            const auto a=values[t];
+            const u64 s790=phase790?pfaMulMod(61,S,1ull<<30):for401(S);
+            return rep354({pfaMulMod(61,a.first,s790),pfaMulMod(61,a.second,s790)});
+          };
+          if(cube385==4 || cube385==5){
+            for(size_t i=0;i<span385;++i)tab3[offset+i]=coeff(i);
+          }else{
+            for(size_t y=0;y<512;++y)for(size_t x=0;x<512;++x){
+              tab3[offset+y*512+x]=coeff(y*x);
+              size_t j=y*512+x;
+              if(cube385==2)j=(y>>3)*4096+(x>>3)*64+(y&7)*8+(x&7);
+              if(cube385==3)j=x*512+y;
+              auto b=coeff((y+512)*x);
+              tab3[offset+262144+j]=b;
+              if(cube385==6)tab3[offset+524288+x*512+y]=b;
+            }
+          }
+        }else{
+          if(layout388>>12) {
+            const u32 shift=layout388>>12;
+            if (shift<21 || shift>25 || compact388 || cube385 || rawMiddle61)
+              throw "Invalid private six-row normalization";
+            const u64 S=1ull<<((1+30*shift)%61);
+            if(pfaMulMod(61,pfaMulMod(61,S,S),1ull<<shift)!=4)
+              throw "Private scaling failed";
+            for(size_t k=0;k<count;++k) {
+              const auto a=tab3[off+k];
+              tab3[offset+k]=rep354({pfaMulMod(61,a.first,S),pfaMulMod(61,a.second,S)});
+              tab3[offset+count+k]=rep354(tab3[off+count+k]);
+            }
+          }else{
+            for(size_t k=0;k<2*count;++k) tab3[offset+k]=rep354(tab3[off+k+(k<count ? 4*count+count/2 : 0)]);
+          }
+        }
+        for(size_t y=0;y<512;++y) tab3[offset+span385+y]=rep354(tab3[bh+y]);
+        if(rawMiddle61) for(size_t y=0;y<512;++y) {
+          const auto a=tab3[bh+y];
+          tab3[offset+span385+512+y]=rep354({pfaMulMod(61,a.first,1ull<<30),pfaMulMod(61,a.second,1ull<<30)});
+        }
+      }
+
+      if ((middle==7 || middle==9) && smallH==512 && width==512) {
+        const auto offset=off+4*count+count/2;
+        const size_t span768=short768==1?2080u*64:short768==2?65536u:count;
+        tab3.resize(offset+2*count+span768);
+        auto rep354=[&](ulong2 a){
+          auto split354=[&](u64 v){
+            const i64 z=i64((v+mod/2+(1ull<<29))%mod)-i64(mod/2)-(1ll<<29);
+            const i64 s=i64(u64(z+(1ll<<29))&0x3fffffffull)-(1ll<<29);
+            return std::pair<i64,i64>(2*s,(z-s)>>30);
+          };
+          auto [s,t]=split354(a.first);
+          auto [u,v]=split354(a.second);
+          for(i64 z:{s,t,u,v,s+u,t+v,s-u,t-v}) if(z>INT32_MAX||z<INT32_MIN) throw "354 input";
+          
+          constexpr i64 A=(1ll<<31)-1,H=1ll<<30,p=(1ll<<61)-1,gap=1ll<<34;
+          auto bias=[&](i64 w,i64 z){
+            i64 lo=0,hi=0;
+            for(i64 a : {A*(s/2),H*t,A*(w/2),H*z}){
+              if(a<0)lo+=a;else hi+=a;
+            }
+            const i64 bit=lo< -p+gap;
+            if(lo<=gap-p*(1+bit) || hi>=p*(2-bit)-gap)throw "inverse bound 361";
+            // For signed 31-bit input limbs the constant 1.5 P also suffices.
+            i64 span=(H/2)*(std::abs(s)+std::abs(w));
+            i64 mn= -span,mx=span;
+            for(i64 a:{H*t,H*z}) {if(a<0)mn+=a;else mx+=a;}
+            if(mn<=-(p+p/2)+gap || mx>=p+p/2-gap)throw "signed bound 361";
+            return u32(bit);
+          };
+          return ulong2{bias(-u,-v)|u32(s)|(u64(u32(t))<<32),bias(u,v)|u32(u)|(u64(u32(v))<<32)};
+        };
+        for(size_t k=0;k<2*count;++k) tab3[offset+k]=rep354(tab3[off+k]);
+        // The shared square-only table is symmetric since its exponent
+        // is x*y. Generic products retain the original two direct tables.
+        if(share){
+          const u64 T=710584027166519170ull;
+          if(pfaMulMod(61,pfaMulMod(61,T,T),pfaMulMod(61,T,9ull<<20))!=4)
+            throw "Shared middle cubic identity";
+        }
+        const u32 extra678=layout388>>12;
+        if(extra678>4)throw "Radix nine stage count";
+        const u64 f678=1ull<<((52+30*extra678)%61);
+        const u64 S=cube385==9?(compact388?710584027166519170ull:239426886415360026ull):cube385==7?(compact388?1562041883350605358ull:642652389352628020ull):
+                (compact388 && middle==9 && !cube385)?f678:2ull;
+        // Private radix nine input only. The paired-square path has its
+        // own forward roots (old S=2). A further 2^-10 supplies 2^-20
+        // on the output. This leaves the public inverse untouched.
+        if(!cube385 && compact388 && middle==9 &&
+           pfaMulMod(61,pfaMulMod(61,S,S),1ull<<(20+extra678))!=4)
+           throw "Radix nine forward scale mismatch";
+        if(cube385 && (cube385!=middle || pfaMulMod(61,pfaMulMod(61,S,S),
+            pfaMulMod(61,middle==7?(compact388?35ull<<20:35ull):(compact388?9ull<<20:9ull),S))!=4))throw "386 scale";
+        for(size_t k=0;k<count;k++){
+          const u32 x=k%512,y=k/512;
+          size_t slot=k;
+          if(short768==1) {
+            if(x/8<y/8)continue;
+            slot=(x/8*(x/8+1)/2+y/8)*64+(y%8)*8+(x%8);
+          } else if(short768==2) {
+            if(k>=65536)break;
+          }
+          if(slot>=span768)throw "Middle slot";
+          const auto a=short768==2?values[k]:tab3[off+k];
+          const u64 center792=710584027166519170ull;
+          // Replacing the row's last fold by the 31+d extraction
+          // multiplies every DFT coefficient by 2^(31+d). Undo it.
+          // For the split layouts the paired non-DC channels carry
+          // 2*qf + qi and all three raw extractions carry 31 each.
+          // Select e such that 3e+93+2*qf+qi = 0 (mod 61).
+          const u32 a793=phase792>>1;
+          const u32 e793=(a793==1||a793==2)?22:a793==3?21:30-a793;
+          const u64 V=phase792?pfaMulMod(61,center792,1ull<<e793):
+                      share?center792:for401(S);
+          const ulong2 w={pfaMulMod(61,a.first,V),pfaMulMod(61,a.second,V)};
+          tab3[offset+2*count+slot]=share==3?w:rep354(w);
+        }
+      }
+
+    }
+
     // Append tab3 to tab
     tabsize = tab.size();
     tab.resize(tabsize + tab3.size());
     memcpy((double *) tab.data() + tabsize * 2, tab3.data(), tab3.size() * 2 * sizeof(ulong));
+    if(layout388&512u) {
+      if(width!=512 || smallH!=512 || middle!=8 || !fft.NTT_GF31 || fft.FFT_FP32 || fft.FFT_FP64 ||
+         (layout388&~3840u)!=0)throw "Invalid 31-bit split geometry";
+      // Append, never insert into the existing tables. In particular the
+      // 61-bit field's ordinary table starts at exactly the old offset.
+      const size_t off=tab.size();
+      const size_t expected=4352+12800+((layout388&256u)?(windows?328192:196608):0);
+      if(off!=expected)throw "Split 31-bit offset mismatch";
+      vector<uint2> more(windows?328704:196608);
+      auto pair31=[layout388](const GF31& z) {
+        const uint2 w{z.s0().get(),z.s1().get()};
+        return (layout388&1024u) ? evenTwiddle31(w) : scaledGF31(w);
+      };
+      GF31 root=GF31::root_one(2097152);
+      if(windows)fillSplitWindows(more.data(),root,pair31);
+      else {
+        for(u32 j=0;j<8;j++)for(u32 y=0;y<32;y++) {
+          GF31 step=root.pow(j*512+y),v(1,0);
+          for(u32 x=0;x<512;x++,v=v.mul(step))more[(j*32+y)*512+x]=pair31(v);
+        }
+        GF31 step=root.pow(32),v(1,0);
+        for(u32 z=0;z<65536;z++,v=v.mul(step))more[131072+z]=pair31(v);
+      }
+      tab.resize(off+more.size()/2);
+      memcpy((double*)tab.data()+off*2,more.data(),more.size()*sizeof(uint2));
+    }
   }
 
   return tab;
@@ -1220,6 +1975,18 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
 
 TrigBufCache::~TrigBufCache() = default;
 
+// -use DD_TRIG=1 appends the low parts of the tabMul twiddles to an FP64-only FFT's small trig tables.  The tail's precomputed trig
+// values (TAIL_TRIGS 0 and 1) would sit at the same place, so DD_TRIG needs the default TAIL_TRIGS=2.  Not for the 256 radix-8 layout.
+static bool ddTrigTable(Args *args, FFTConfig fft, u32 tail_trigs, u32 size, u32 radix) {
+  if (!args->value("DD_TRIG", 0)) { return false; }
+  if (!fft.FFT_FP64 || fft.FFT_FP32 || fft.NTT_GF31 || fft.NTT_GF61 || (size == 256 && radix == 8)) { return false; }
+  if (tail_trigs != 2) {
+    log("DD_TRIG needs TAIL_TRIGS=2\n");
+    throw "DD_TRIG needs TAIL_TRIGS=2";
+  }
+  return true;
+}
+
 TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u32 middle, u32 height, u32 nH, bool tail_single_wide) {
   std::scoped_lock const lock{mut};
   auto& m = small;
@@ -1229,7 +1996,9 @@ TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u3
   u32 const tail_trigs31 = args->value("TAIL_TRIGS31", 2);             // Default is reading GF31 trigs from memory
   u32 const tail_trigs32 = args->value("TAIL_TRIGS32", 2);             // Default is calculating FP32 trigs from scratch, no memory accesses
   u32 const tail_trigs61 = args->value("TAIL_TRIGS61", 2);             // Default is reading GF61 trigs from memory
-  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide);
+  bool const ddTrig = ddTrigTable(args, fft, tail_trigs, width, nW);
+  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide)
+                       | (u32(ddTrig) << 17) | pairedTailKey(args);
 
   // See if there is an existing smallTrigCombo that we can return (using only a subset of the data)
   // In theory, we could match any smallTrigCombo where width matches.  However, SMALLTRIG_GF31_SIZE wouldn't be able to figure out the size.
@@ -1246,7 +2015,7 @@ TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u3
   if (it != m.end() && (p = it->second.lock())) return p;
 
   // Create a new non-combo
-  p = make_shared<TrigBuf>(context, genSmallTrig(fft, width, nW));
+  p = make_shared<TrigBuf>(context, genSmallTrig(fft, width, nW, ddTrig));
   m[key] = p;
   smallCache.add(p);
   return p;
@@ -1257,7 +2026,7 @@ TrigPtr TrigBufCache::smallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 m
   u32 const tail_trigs31 = args->value("TAIL_TRIGS31", 2);             // Default is reading GF31 trigs from memory
   u32 const tail_trigs32 = args->value("TAIL_TRIGS32", 2);             // Default is calculating FP32 trigs from scratch, no memory accesses
   u32 const tail_trigs61 = args->value("TAIL_TRIGS61", 2);             // Default is reading GF61 trigs from memory
-  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide);
+  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide) | pairedTailKey(args);
 
   // If there are no pre-computed trig values we might be able to share this trig table with fft_WIDTH
   if (((tail_trigs == 2 && fft.FFT_FP64) || (tail_trigs32 == 2 && fft.FFT_FP32)) && !fft.NTT_GF31 && !fft.NTT_GF61)
@@ -1277,16 +2046,16 @@ TrigPtr TrigBufCache::smallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 m
   return p;
 }
 
-TrigPtr TrigBufCache::middleTrig(Args * /*args*/, FFTConfig fft, u32 SMALL_H, u32 MIDDLE, u32 width) {
+TrigPtr TrigBufCache::middleTrig(Args * /*args*/, FFTConfig fft, u32 SMALL_H, u32 MIDDLE, u32 width, u32 cube385) {
   std::scoped_lock const lock{mut};
   auto& m = middle;
-  u32 const key_part = make_key_part(fft.FFT_FP64, 0, fft.NTT_GF31, 0, fft.FFT_FP32, 0, fft.NTT_GF61, 0, 0);
-  decay_t<decltype(m)>::key_type const key{SMALL_H, MIDDLE, width, key_part};
+  u32 const key_part = make_key_part(fft.FFT_FP64, 0, fft.NTT_GF31, 0, fft.FFT_FP32, 0, fft.NTT_GF61, 0, fft.isPfa());   // FFT64 may or may not be PFA
+  decay_t<decltype(m)>::key_type const key{SMALL_H, MIDDLE, width, key_part, cube385};
 
   TrigPtr p{};
   auto it = m.find(key);
   if (it == m.end() || !(p = it->second.lock())) {
-    p = make_shared<TrigBuf>(context, genMiddleTrig(fft, SMALL_H, MIDDLE, width));
+    p = make_shared<TrigBuf>(context, genMiddleTrig(fft, SMALL_H, MIDDLE, width,cube385));
     m[key] = p;
     middleCache.add(p);
   }

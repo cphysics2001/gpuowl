@@ -3,6 +3,12 @@
 // mapping all cl* calls to cu* equivalents via the CUDA Driver API.
 
 #include "tinycuda.h"
+#ifndef PRPLL_HAVE_NVPTXCOMPILER
+#define PRPLL_HAVE_NVPTXCOMPILER (CUDA_VERSION >= 11010 && __has_include(<nvPTXCompiler.h>))
+#endif
+#if PRPLL_HAVE_NVPTXCOMPILER
+#include <nvPTXCompiler.h>
+#endif
 #include "cudawrap.h"  // For NvrtcProgram::preprocessOpenCL and compile
 #include "../log.h"
 #include "../clwrap.h"  // For the CUDA-only helper declarations (cudaKernelResources etc.)
@@ -111,32 +117,30 @@ static void moduleRelease(CUmodule m) {
   }
 }
 
-// Global state for CUDA initialization
-static bool g_cudaInitialized = false;
-static void ensureCudaInit() {
-  if (!g_cudaInitialized) {
-    CUresult const err = cuInit(0);
-    if (err != CUDA_SUCCESS) {
-      fprintf(stderr, "cuInit failed: %d\n", (int)err);
-    }
-    g_cudaInitialized = true;
-  }
-}
-
-// Global device list (allocated once, never freed)
+// Publish the complete list once. If the driver fails, report the
+// original CUDA operation and error in the application log. A partially
+// discovered device list must never change the meaning of -device N.
 static vector<_cl_device_id> g_devices;
-static bool g_devicesEnumerated = false;
 
-static void enumerateDevices() {
-  if (g_devicesEnumerated) return;
-  ensureCudaInit();
-  int count = 0;
-  cuDeviceGetCount(&count);
-  g_devices.resize(count);
-  for (int i = 0; i < count; i++) {
-    cuDeviceGet(&g_devices[i].dev, i);
-  }
-  g_devicesEnumerated = true;
+static int enumerateDevices() {
+  static const int status = []() -> int {
+    if (auto err = cuInit(0); err != CUDA_SUCCESS) {
+      return clResult("cuInit", err);
+    }
+    int count = 0;
+    if (auto err = cuDeviceGetCount(&count); err != CUDA_SUCCESS) {
+      return clResult("cuDeviceGetCount", err);
+    }
+    vector<_cl_device_id> found(count);
+    for (int i = 0; i < count; ++i) {
+      if (auto err = cuDeviceGet(&found[i].dev, i); err != CUDA_SUCCESS) {
+        return clResult("cuDeviceGet", err);
+      }
+    }
+    g_devices = std::move(found);
+    return CL_SUCCESS;
+  }();
+  return status;
 }
 
 // ---- OpenCL API implementations ----
@@ -151,7 +155,10 @@ unsigned clGetPlatformIDs(unsigned num, cl_platform_id* platforms, unsigned* num
 }
 
 int clGetDeviceIDs(cl_platform_id, cl_device_type, unsigned num, cl_device_id* devices, unsigned* numRet) {
-  enumerateDevices();
+  if (int status = enumerateDevices(); status != CL_SUCCESS) {
+    if (numRet) *numRet = 0;
+    return status;
+  }
   unsigned const n = u32(g_devices.size());
   if (numRet) *numRet = n;
   if (devices) {
@@ -365,6 +372,9 @@ int clCompileProgram(cl_program prog, unsigned  /*nDevices*/, const cl_device_id
   if (!prog) return CL_INVALID_PROGRAM;
 
   // Get device arch for NVRTC
+  if (!devices && (enumerateDevices() != CL_SUCCESS || g_devices.empty())) {
+    return CL_DEVICE_NOT_FOUND;
+  }
   CUdevice const dev = devices ? devices[0]->dev : g_devices[0].dev;
   int major = 0, minor = 0;
   cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
@@ -420,6 +430,8 @@ int clCompileProgram(cl_program prog, unsigned  /*nDevices*/, const cl_device_id
     string tok;
     while (iss >> tok) {
       if (tok.starts_with("-D")) {
+        nvrtcOpts.push_back(tok);
+      } else if (tok=="--Ofast-compile=min" || tok=="--Ofast-compile=mid") {
         nvrtcOpts.push_back(tok);
       } else if (tok == "-cl-finite-math-only" || tok == "-cl-fast-relaxed-math") {
         // FMA contraction already enabled above via --fmad=true.
@@ -1411,6 +1423,45 @@ CudaSmLimits cudaSmLimits() {
 // Done after compiling and after the kernel cache, so that a kernel compiles (and is cached) once whatever its register limit.
 // smemSpill adds .pragma "enable_smem_spilling" (ptxas from CUDA 13.0, sm_75 and up): the registers the limit makes ptxas spill go
 // to the block's shared memory, as far as there is room, instead of local memory.  If the JIT rejects it, the kernel is loaded without.
+
+// Compile modified register directives with the same toolkit as NVRTC.
+// A separate compiler can accept PTX newer than the installed driver's JIT.
+static bool compileLimitedPtx(const string& ptx, string& cubin) {
+#if PRPLL_HAVE_NVPTXCOMPILER
+  CUdevice dev;
+  int major = 0, minor = 0;
+  if (cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) != CUDA_SUCCESS) return false;
+  nvPTXCompilerHandle compiler = nullptr;
+  nvPTXCompileResult rc = nvPTXCompilerCreate(&compiler, ptx.size(), ptx.data());
+  if (rc != NVPTXCOMPILE_SUCCESS) return false;
+  string arch = "--gpu-name=sm_" + to_string(major * 10 + minor);
+  const char* opts[] = {arch.c_str(), "--opt-level=3"};
+  rc = nvPTXCompilerCompile(compiler, 2, opts);
+  size_t size = 0;
+  if (rc == NVPTXCOMPILE_SUCCESS) rc = nvPTXCompilerGetCompiledProgramSize(compiler, &size);
+  if (rc == NVPTXCOMPILE_SUCCESS) {
+    cubin.resize(size);
+    rc = nvPTXCompilerGetCompiledProgram(compiler, cubin.data());
+  }
+  if (rc != NVPTXCOMPILE_SUCCESS) {
+    cubin.clear();
+    if (nvPTXCompilerGetErrorLogSize(compiler, &size) == NVPTXCOMPILE_SUCCESS && size) {
+      string errors(size, '\0');
+      if (nvPTXCompilerGetErrorLog(compiler, errors.data()) == NVPTXCOMPILE_SUCCESS)
+        fprintf(stderr, "PTX compiler for register limit: %s\n", errors.c_str());
+    }
+  }
+  nvPTXCompilerDestroy(&compiler);
+  return rc == NVPTXCOMPILE_SUCCESS;
+#else
+  (void)ptx;
+  cubin.clear();
+  return false;  // loadModule uses the driver's PTX JIT when no CUBIN is available.
+#endif
+}
+
 bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs, int minBlocks, bool smemSpill) {
   if (!prog || !prog->moduleLoaded || (maxRegs <= 0 && minBlocks <= 0)) { return false; }
   ensureContextCurrent();
@@ -1433,11 +1484,13 @@ bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs,
   char jitErrorLog[8192] = {};
   CUjit_option jitOpts[] = { CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_ERROR_LOG_BUFFER };
   void* jitOptVals[] = { (void*)(size_t)sizeof(jitErrorLog), (void*)jitErrorLog };
+  compileLimitedPtx(ptx, prog->cubin);
   CUresult r = loadModule(prog, 2, jitOpts, jitOptVals);
   if (r != CUDA_SUCCESS && smemSpill) {
     fprintf(stderr, "%s: the JIT rejected enable_smem_spilling, loading it without (%s)\n", kernelName, jitErrorLog);
     ptx.erase(ptx.find(pragma, entry + directive.size()), pragma.size());
     jitErrorLog[0] = 0;
+    compileLimitedPtx(ptx, prog->cubin);
     r = loadModule(prog, 2, jitOpts, jitOptVals);
   }
   if (r != CUDA_SUCCESS) {
@@ -1450,6 +1503,14 @@ bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs,
 }
 
 // C++ linkage — must be outside the extern "C" block above.
+
+bool cudaHasNttCompileModes() {
+  static bool const supported=[] {
+    int major=0, minor=0;
+    return nvrtcVersion(&major,&minor)==NVRTC_SUCCESS && (major>13 || (major==13 && minor>=2));
+  }();
+  return supported;
+}
 
 // Set L1 cache configuration
 void cudaSetL1Config(int x) {
@@ -1465,7 +1526,7 @@ void cudaSetL1Config(int x) {
 // window with hitRatio sized so that only the actual buffer bytes get persisting treatment,
 // not the gaps between non-contiguous allocations.
 #if CUDA_VERSION >= 11000
-void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers) {
+void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers, int ratio, int base) {
   if (!q) return;
 
   // Find address span and total data size
@@ -1488,7 +1549,10 @@ void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers)
 
   // Query the device's max access policy window size
   int maxWindowSize = 0;
-  cuDeviceGetAttribute(&maxWindowSize, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, 0);
+  CUdevice device;
+  if (cuCtxGetDevice(&device) != CUDA_SUCCESS) return;
+  cuDeviceGetAttribute(&maxWindowSize, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, device);
+  if (maxWindowSize <= 0) return;
   if (maxWindowSize > 0 && std::cmp_greater(spanBytes, maxWindowSize)) {
     fprintf(stderr, "L2 persist: span %zuMB exceeds max window %dMB, clamping\n",
             spanBytes / (1024*1024), maxWindowSize / (1024*1024));
@@ -1504,9 +1568,16 @@ void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers)
   memset(&attr, 0, sizeof(attr));
   attr.accessPolicyWindow.base_ptr = (void*)(uintptr_t)minAddr;
   attr.accessPolicyWindow.num_bytes = spanBytes;
-  attr.accessPolicyWindow.hitRatio = hitRatio;
+  if (base>0) {
+    const auto half=(spanBytes/2)&~size_t(127);
+    if(base==2)attr.accessPolicyWindow.base_ptr=(void*)(uintptr_t)(minAddr+half);
+    if(base==3)attr.accessPolicyWindow.base_ptr=(void*)(uintptr_t)(minAddr+half/2);
+    if(base==4)attr.accessPolicyWindow.base_ptr=(void*)(uintptr_t)(minAddr+half+half/2);
+    attr.accessPolicyWindow.num_bytes=base<4?half:spanBytes-half-half/2;
+  }
+  attr.accessPolicyWindow.hitRatio = ratio ? float(std::abs(ratio))*.01f : hitRatio;
   attr.accessPolicyWindow.hitProp = CU_ACCESS_PROPERTY_PERSISTING;
-  attr.accessPolicyWindow.missProp = CU_ACCESS_PROPERTY_STREAMING;
+  attr.accessPolicyWindow.missProp = ratio<0 ? CU_ACCESS_PROPERTY_NORMAL:CU_ACCESS_PROPERTY_STREAMING;
 
   CUresult const r = cuStreamSetAttribute(q->stream, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, &attr);
   if (r != CUDA_SUCCESS) {
@@ -1518,7 +1589,7 @@ void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers)
   }
 }
 #else
-void cudaSetL2Persistent(cl_command_queue, const std::vector<cl_mem>&) {}
+void cudaSetL2Persistent(cl_command_queue, const std::vector<cl_mem>&,int,int) {}
 #endif
 
 // Reserve a fraction of the device's max persisting L2 cache size for the current context.
@@ -1531,7 +1602,9 @@ void cudaSetL2PersistLimit(int pct) {
   ensureContextCurrent();
 
   int maxPersist = 0;
-  cuDeviceGetAttribute(&maxPersist, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, 0);
+  CUdevice device;
+  if (cuCtxGetDevice(&device) != CUDA_SUCCESS) return;
+  cuDeviceGetAttribute(&maxPersist, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, device);
   if (maxPersist <= 0) return;
 
   pct = std::clamp(pct, 0, 100);
@@ -1545,8 +1618,21 @@ void cudaSetL2PersistLimit(int pct) {
             target / (1024*1024), maxPersist / (1024*1024), pct);
   }
 }
+void cudaResetL2ForTune() {
+  ensureContextCurrent();
+  cudaSetL2PersistLimit(0);
+  // Unsupported devices have no persisting cache to reset.
+  CUdevice device;
+  int maxPersist = 0;
+  if (cuCtxGetDevice(&device) == CUDA_SUCCESS &&
+      cuDeviceGetAttribute(&maxPersist, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, device) == CUDA_SUCCESS && maxPersist > 0) {
+    CUresult const r = cuCtxResetPersistingL2Cache();
+    if (r != CUDA_SUCCESS) throw std::string("Cannot reset persisting L2 cache for tuning");
+  }
+}
 #else
 void cudaSetL2PersistLimit(int) {}
+void cudaResetL2ForTune() {}
 #endif
 
 
@@ -1586,6 +1672,249 @@ int clGraphLaunch(cl_graph graph) {
   ensureContextCurrent();
   CUresult r = cuGraphLaunch(graph->graphExec, graph->queue->stream);
   return clResult("clGraphLaunch", r);
+}
+
+
+#if CUDA_VERSION >= 12030
+// Only accept the fully waited, seven-kernel two-field squaring graph. Its
+// carry kernel waits for both middle-outs, each of which waits for its tail,
+// and each tail waits for its middle-in. Thus carry's input wait establishes
+// completion of all six preceding nodes before it reads either CRT component.
+static CUresult repeatPDLChain(CUstream stream, CUgraph original, CUgraph target, unsigned count, int priorityMode, int creationOrder, bool* applied) {
+  *applied = false;
+  size_t n = 0, e = 0;
+  CUresult r = cuGraphGetNodes(original, nullptr, &n);
+  // Three independent streams yield ten nodes. Flatten only on request,
+  // and only if the exact, full-completion dependency graph is captured.
+  const bool triple = n == 10 && (creationOrder != 0 || priorityMode != 0);
+  if (r != CUDA_SUCCESS || (n != 7 && !triple)) return r;
+  vector<CUgraphNode> nodes(n);
+  r = cuGraphGetNodes(original, nodes.data(), &n);
+  if (r != CUDA_SUCCESS) return r;
+  map<string, CUgraphNode> named;
+  map<CUgraphNode, string> names;
+  map<CUgraphNode, CUDA_KERNEL_NODE_PARAMS> params;
+  for (auto node : nodes) {
+    CUgraphNodeType type;
+    r = cuGraphNodeGetType(node, &type);
+    if (r != CUDA_SUCCESS) return r;
+    if (type != CU_GRAPH_NODE_TYPE_KERNEL) return CUDA_SUCCESS;
+    CUDA_KERNEL_NODE_PARAMS p{};
+    r = cuGraphKernelNodeGetParams(node, &p);
+    if (r != CUDA_SUCCESS) return r;
+    const char* name = nullptr;
+    r = cuFuncGetName(&name, p.func);
+    if (r != CUDA_SUCCESS) return r;
+    if (!name) return CUDA_SUCCESS;
+    // Use one two-field topology description for the 32+61 and 31+61
+    // graphs. Only the scheduling label changes. The captured function,
+    // its parameters, all kernel attributes and every edge are retained.
+    string label(name);
+    if (!triple && (creationOrder || priorityMode) &&
+        (label=="fftMiddleIn" || label=="tailSquare" || label=="fftMiddleOut")) label+="GF31";
+    if (named.count(label)) return CUDA_SUCCESS;
+    named[label]=node; names[node]=label; params[node]=p;
+  }
+  vector<pair<string,string>> expected = {
+    {"fftMiddleInGF31","tailSquareGF31"}, {"tailSquareGF31","fftMiddleOutGF31"},
+    {"fftMiddleOutGF31","carryFused"}, {"fftMiddleInGF61","tailSquareGF61"},
+    {"tailSquareGF61","fftMiddleOutGF61"}, {"fftMiddleOutGF61","carryFused"}};
+  if (triple) {
+    expected.emplace_back("fftMiddleIn", "tailSquare");
+    expected.emplace_back("tailSquare", "fftMiddleOut");
+    expected.emplace_back("fftMiddleOut", "carryFused");
+  }
+  for (auto const& edge : expected)
+    if (!named.count(edge.first) || !named.count(edge.second)) return CUDA_SUCCESS;
+  r = cuGraphGetEdges_v2(original, nullptr, nullptr, nullptr, &e);
+  if (r != CUDA_SUCCESS) return r;
+  if (e != expected.size()) return CUDA_SUCCESS;
+  vector<CUgraphNode> from(e), to(e);
+  vector<CUgraphEdgeData> data(e);
+  r = cuGraphGetEdges_v2(original, from.data(), to.data(), data.data(), &e);
+  if (r != CUDA_SUCCESS) return r;
+  vector<pair<string,string>> actual;
+  // A linked FP32/GF31 grid and a GF61 grid give two ordinary
+  // chains. Require exact edge types, including both completion
+  // dependencies into carryFused, before flattening the graph.
+  const bool ordinaryPair = n==7 && e==6 && (creationOrder!=0 || priorityMode!=0) &&
+        data[0].type==CU_GRAPH_DEPENDENCY_TYPE_DEFAULT;
+  for (size_t k = 0; k < e; ++k) {
+    actual.emplace_back(names.at(from[k]), names.at(to[k]));
+    if (triple || ordinaryPair) {
+      if (data[k].type != CU_GRAPH_DEPENDENCY_TYPE_DEFAULT || data[k].from_port != 0 || data[k].to_port != 0)
+        return CUDA_SUCCESS;
+    } else if (data[k].type != CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC ||
+               data[k].from_port != CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC || data[k].to_port != 0)
+      return CUDA_SUCCESS;
+  }
+  auto sortedExpected = expected;
+  sort(actual.begin(), actual.end()); sort(sortedExpected.begin(), sortedExpected.end());
+  if (actual != sortedExpected) return CUDA_SUCCESS;
+  if (priorityMode < 0 || priorityMode > 415 || priorityMode%100 > 15 || creationOrder < 0 || creationOrder > 3)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!triple && !ordinaryPair && priorityMode > 5) return CUDA_SUCCESS;
+  const int policy=priorityMode/100;
+  priorityMode%=100;
+  CUstreamAttrValue attr{};
+  if (policy) {
+    r=cuStreamGetAttribute(stream,CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,&attr);
+    if (r!=CUDA_SUCCESS) return r;
+    log("Graph L2 policy %d, %zu bytes at %.3f\n",policy,attr.accessPolicyWindow.num_bytes,
+        (double)attr.accessPolicyWindow.hitRatio);
+  }
+  int leastPriority = 0, greatestPriority = 0;
+  r = cuCtxGetStreamPriorityRange(&leastPriority, &greatestPriority);
+  if (r != CUDA_SUCCESS) return r;
+  if (creationOrder) {
+    vector<string> sequence;
+    if (creationOrder == 1) sequence = {"fftMiddleInGF61","tailSquareGF61","fftMiddleOutGF61",
+                                      "fftMiddleInGF31","tailSquareGF31","fftMiddleOutGF31","carryFused"};
+    if (creationOrder == 2) sequence = {"fftMiddleInGF61","fftMiddleInGF31","tailSquareGF61",
+                                      "tailSquareGF31","fftMiddleOutGF61","fftMiddleOutGF31","carryFused"};
+    if (creationOrder == 3) sequence = {"fftMiddleInGF31","fftMiddleInGF61","tailSquareGF31",
+                                      "tailSquareGF61","fftMiddleOutGF31","fftMiddleOutGF61","carryFused"};
+    if (triple) {
+      if (creationOrder == 1) sequence = {"fftMiddleInGF61","tailSquareGF61","fftMiddleOutGF61",
+                                        "fftMiddleInGF31","tailSquareGF31","fftMiddleOutGF31",
+                                        "fftMiddleIn","tailSquare","fftMiddleOut","carryFused"};
+      if (creationOrder == 2) sequence = {"fftMiddleInGF61","fftMiddleInGF31","fftMiddleIn",
+                                        "tailSquareGF61","tailSquareGF31","tailSquare",
+                                        "fftMiddleOutGF61","fftMiddleOutGF31","fftMiddleOut","carryFused"};
+      if (creationOrder == 3) sequence = {"fftMiddleIn","fftMiddleInGF31","fftMiddleInGF61",
+                                        "tailSquare","tailSquareGF31","tailSquareGF61",
+                                        "fftMiddleOut","fftMiddleOutGF31","fftMiddleOutGF61","carryFused"};
+    }
+    nodes.clear();
+    for (auto const& name : sequence) nodes.push_back(named.at(name));
+  }
+  log("Graph scheduling: priority=%d order=%d range=%d..%d\n",
+      priorityMode, creationOrder, greatestPriority, leastPriority);
+  // Middle-in kernels in this research build now wait before ANY input read,
+  // including FFT3161. A new iteration can prepare early, but cannot consume
+  // the shared in-place buffer until the preceding carry has fully completed.
+  CUgraphNode previousCarry = nullptr;
+  for (unsigned i = 0; i < count; ++i) {
+    map<CUgraphNode, CUgraphNode> copies;
+    for (auto node : nodes) {
+      CUgraphNode copy = nullptr;
+      r = cuGraphAddKernelNode(&copy, target, nullptr, 0, &params.at(node));
+      if (r != CUDA_SUCCESS) return r;
+      r = cuGraphKernelNodeCopyAttributes(copy, node);
+      if (r != CUDA_SUCCESS) return r;
+      auto const& name = names.at(node);
+      if (policy) {
+        CUkernelNodeAttrValue v{};
+        bool keep=policy==1 || (policy==2 && (name.ends_with("GF61") || name=="carryFused")) ||
+            (policy==3 && name=="carryFused");
+        if(keep) v.accessPolicyWindow=attr.accessPolicyWindow;
+        r=cuGraphKernelNodeSetAttribute(copy,CU_KERNEL_NODE_ATTRIBUTE_ACCESS_POLICY_WINDOW,&v);
+        if(r!=CUDA_SUCCESS)return r;
+      }
+      if (priorityMode) {
+        bool const selected = (priorityMode == 1 && name.ends_with("GF61")) ||
+            (priorityMode == 2 && name.ends_with("GF31")) ||
+            (priorityMode == 3 && name == "carryFused") ||
+            (priorityMode == 4 && name.starts_with("fftMiddleOut")) ||
+            (priorityMode == 5 && name == "tailSquareGF61") ||
+            (priorityMode == 6 && name.starts_with("tailSquare")) ||
+            (priorityMode == 7 && name.starts_with("fftMiddleIn")) ||
+            (priorityMode == 8 && name == "fftMiddleInGF61") ||
+            (priorityMode == 9 && name == "fftMiddleOutGF61") ||
+            (priorityMode == 10 && name == "tailSquareGF31") ||
+            (priorityMode == 11 && name.ends_with("GF61") && name != "fftMiddleOutGF61") ||
+            (priorityMode == 12 && name.ends_with("GF61") && name != "fftMiddleInGF61") ||
+            (priorityMode == 13 && name.ends_with("GF61") && name != "tailSquareGF61") ||
+            (priorityMode == 14 && !name.ends_with("GF61") && !name.ends_with("GF31"));
+        CUkernelNodeAttrValue priority{};
+        priority.priority = selected ? greatestPriority : leastPriority;
+        if(priorityMode==15) priority.priority=name.ends_with("GF61") ? greatestPriority :
+            name.ends_with("GF31") ? (greatestPriority+leastPriority)/2 : leastPriority;
+        r = cuGraphKernelNodeSetAttribute(copy, CU_KERNEL_NODE_ATTRIBUTE_PRIORITY, &priority);
+        if (r != CUDA_SUCCESS) return r;
+        CUkernelNodeAttrValue observed{};
+        r = cuGraphKernelNodeGetAttribute(copy, CU_KERNEL_NODE_ATTRIBUTE_PRIORITY, &observed);
+        if (r != CUDA_SUCCESS) return r;
+        if (observed.priority != priority.priority) return CUDA_ERROR_INVALID_VALUE;
+      }
+      copies[node] = copy;
+    }
+    vector<CUgraphNode> cf, ct;
+    for (size_t k = 0; k < e; ++k) { cf.push_back(copies.at(from[k])); ct.push_back(copies.at(to[k])); }
+    r = cuGraphAddDependencies_v2(target, cf.data(), ct.data(), data.data(), e);
+    if (r != CUDA_SUCCESS) return r;
+    if (triple && previousCarry) {
+      // Every field of the next square reads carryFused's output. These
+      // edges use ordinary completion even on a device that supports PDL.
+      CUgraphNode predecessors[3] = {previousCarry, previousCarry, previousCarry};
+      CUgraphNode successors[3] = {copies.at(named.at("fftMiddleIn")),
+                                    copies.at(named.at("fftMiddleInGF31")),
+                                    copies.at(named.at("fftMiddleInGF61"))};
+      CUgraphEdgeData links[3]{};
+      r = cuGraphAddDependencies_v2(target, predecessors, successors, links, 3);
+      if (r != CUDA_SUCCESS) return r;
+    } else if (previousCarry) {
+      CUgraphNode predecessors[2] = {previousCarry,previousCarry};
+      CUgraphNode successors[2] = {copies.at(named.at("fftMiddleInGF31")), copies.at(named.at("fftMiddleInGF61"))};
+      CUgraphEdgeData links[2]{};
+      if (!ordinaryPair) for (auto& link : links) {
+        link.type = CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC;
+        link.from_port = CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC;
+      }
+      r = cuGraphAddDependencies_v2(target, predecessors, successors, links, 2);
+      if (r != CUDA_SUCCESS) return r;
+    }
+    previousCarry = copies.at(named.at("carryFused"));
+  }
+  *applied = true;
+  if (triple) log("Three-field graph: %u iterations, %u kernels, %u ordinary edges\n",
+                  count, 10*count, 12*count-3);
+  else if (ordinaryPair) log("Two-field graph: %u iterations, %u kernels, %u ordinary edges\n",
+                      count, 7*count, 8*count-2);
+  else log("PDL chain: %u iterations, %u kernel nodes, %u edges, both next middle-ins wait for full carry completion\n",
+      count, 7*count, 8*count-2);
+  return CUDA_SUCCESS;
+}
+#endif
+
+int clGraphRepeat(cl_graph original, unsigned count, int priorityMode, int creationOrder, cl_graph* result) {
+  ensureContextCurrent();
+  *result = nullptr;
+  if (!original || count < 2 || count > 256) return CL_INVALID_VALUE;
+  // Explicit config/tune settings take precedence; retain the old research
+  // environment switches only when the caller supplied the -1 sentinel.
+  if (priorityMode == -1) priorityMode = getenv("PRPLL_GRAPH_PRIORITY") ? atoi(getenv("PRPLL_GRAPH_PRIORITY")) : 0;
+  if (creationOrder == -1) creationOrder = getenv("PRPLL_GRAPH_ORDER") ? atoi(getenv("PRPLL_GRAPH_ORDER")) : 0;
+  if (priorityMode < 0 || priorityMode > 415 || priorityMode%100 > 15 || creationOrder < 0 || creationOrder > 3) return CL_INVALID_VALUE;
+  auto* g = new _cl_graph;
+  g->queue = original->queue;
+  CUresult r = cuGraphCreate(&g->graph, 0);
+  bool chainApplied = false;
+#if CUDA_VERSION >= 12030
+  if (r == CUDA_SUCCESS) r = repeatPDLChain(original->queue->stream, original->graph, g->graph, count, priorityMode, creationOrder, &chainApplied);
+#endif
+  if (!chainApplied && r == CUDA_SUCCESS) {
+    CUgraphNode previous = nullptr;
+    for (unsigned i = 0; i < count && r == CUDA_SUCCESS; ++i) {
+      CUgraphNode current = nullptr;
+      // A dependency on the preceding child orders every squaring's complete
+      // graph, including the join from the auxiliary NTT stream.
+      r = cuGraphAddChildGraphNode(&current, g->graph, i ? &previous : nullptr, i ? 1 : 0, original->graph);
+      previous = current;
+    }
+  }
+#if CUDA_VERSION >= 12000
+  unsigned long long const flags = chainApplied && priorityMode ? CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY : 0;
+  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, flags);
+#elif CUDA_VERSION >= 11040
+  if (r == CUDA_SUCCESS) r = cuGraphInstantiateWithFlags(&g->graphExec, g->graph, 0);
+#else
+  if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, nullptr, nullptr, 0);
+#endif
+  if (r != CUDA_SUCCESS) { delete g; return clResult("clGraphRepeat", r); }
+  *result = g;
+  log("CUDA graph batch: %u serial squarings\n", count);
+  return CL_SUCCESS;
 }
 
 int clReleaseGraph(cl_graph graph) {

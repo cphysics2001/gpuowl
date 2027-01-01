@@ -23,6 +23,20 @@ PRPLL implements two primality tests for Mersenne numbers: PRP ("PRobable Prime"
 PRPLL is an OpenCL (GPU) and CUDA program for primality testing Mersenne numbers.
 
 
+## Portable release builds (2026-10-31)
+
+Use `build-windows.py opencl` or `build-windows.py cuda` from an x64 Visual Studio
+Developer Prompt. The script generates the kernel bundle without bash. Set
+`OPENCL_ROOT` for an OpenCL SDK, or `CUDA_PATH` for CUDA 13.2; alternatively set
+`CUDA_REDIST` to the directory containing the extracted NVIDIA redistributable
+archives. The executable is written to `build-windows-opencl` or
+`build-windows-cuda`.
+
+On Linux, use `make CUDA=0` for OpenCL. For a CUDA 13.2 installation in
+`/usr/local/cuda`, use `make CUDA=1 NVRTC_ROOT=/usr/local/cuda PTXC_ROOT=/usr/local/cuda`.
+See the release's top-level README.txt and VALIDATION.txt for runtime requirements
+and the validation limits on each platform.
+
 ## Build
 
 Invoke `make` in the source directory.

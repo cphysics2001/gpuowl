@@ -1,0 +1,216 @@
+--- a/src/tune.cpp
++++ b/src/tune.cpp
+@@ -171,7 +171,6 @@
+ 
+ } // namespace
+ 
+-#ifdef CUDA_BACKEND
+ // Host execution settings interact: batching can change which PDL/cache choice
+ // wins. Search groups twice, then confirm the winner against the starting
+ // configuration in ABBA order. Every timing includes a Gerbicz check.
+@@ -186,21 +185,42 @@
+   u64 const exponent = primes.prevPrime(fft.maxExp());
+   map<string, string> current;
+   auto add = [&](const char* key, int fallback) { current[key] = to_string(args->value(key, fallback)); };
++#ifdef CUDA_BACKEND
+   add("GRAPHS", 1);
+   add("GRAPH_BATCH", 1); add("GRAPH_TAIL", 0);
+   add("L2PERSIST", 0); add("L2PERSISTPCT", 100);
+   add("PDL", 0); add("PDL_EARLY", 0);
++  add("LOADS", 0);
+   bool const pdlSupported = getNvidiaComputeCapability(shared.context->deviceId()) >= 900;
+   if (!pdlSupported) current["PDL"] = current["PDL_EARLY"] = "0";
++#endif
+   if (fft.shape.fft_type == FFT3161) {
+     add("NTT_WEIGHT_TABLE", 0);
+     add("INPLACE_TILE31", args->value("INPLACE_TILE", 16));
+     add("INPLACE_TILE61", args->value("INPLACE_TILE", 16));
+     add("NTT_TRANSPOSE31", 0); add("NTT_TRANSPOSE61", 0);
+   }
++  if (current.empty()) {
++    log("No execution settings to tune for this backend and transform.\n");
++    return {};
++  }
+   auto compatible = [](map<string, string>& values) {
++#ifdef CUDA_BACKEND
++    if (values["PDL"] != "0") {
++      // Match clDefines: timing and persistence must use the same coherent
++      // data-load modes when programmatic launches overlap.
++      int loads = stoi(values["LOADS"]);
++      for (int place : {1, 10}) {
++        int const mode = (loads / place) % 10;
++        if (mode < 2 || mode > 4) loads += (4 - mode) * place;
++      }
++      values["LOADS"] = to_string(loads);
++    }
+     if (values["PDL"] != "0" && values["GRAPHS"] != "0" && stoi(values["GRAPH_BATCH"]) > 1)
+       values["PDL_EARLY"] = "0";
++#else
++    (void)values;
++#endif
+   };
+   compatible(current);
+   auto const initial = current;
+@@ -225,7 +245,7 @@
+     }
+     current = std::move(best);
+   };
+-  log("Tuning CUDA execution settings; graph construction is outside the timed interval.\n");
++  log("Tuning execution settings supported by this backend; setup is outside the timed interval.\n");
+   for (int pass = 0; pass < 2; ++pass) {
+     if (fft.shape.fft_type == FFT3161 && pass == 0) {
+       search("precomputed NTT weights", {{{"NTT_WEIGHT_TABLE", "0"}}, {{"NTT_WEIGHT_TABLE", "1"}}});
+@@ -235,6 +255,7 @@
+                            {"NTT_TRANSPOSE31", to_string(transpose)}, {"NTT_TRANSPOSE61", to_string(transpose)}});
+       search("NTT tiles and transposes", layouts);
+     }
++#ifdef CUDA_BACKEND
+     vector<TuneConfig> batches{{{"GRAPHS", "0"}, {"GRAPH_BATCH", "1"}, {"GRAPH_TAIL", "0"}}};
+     for (int batch : {1, 4, 16, 64, 128, 256}) for (int tail : {0, 1}) {
+       if (batch == 1 && tail) continue;
+@@ -257,6 +278,9 @@
+       for (int pct : {25, 50, 75, 100}) limits.push_back({{"L2PERSISTPCT", to_string(pct)}});
+       search("persisting L2 reservation", limits);
+     }
++#else
++    break; // OpenCL has no CUDA graph, PDL or persisting-cache controls.
++#endif
+   }
+   // A short screen can pick clock drift. Recheck both configurations over 20k
+   // iterations per sample, and do not save an unverified or slower candidate.
+@@ -269,12 +293,11 @@
+   log("Execution tune confirmation: start %.2f, candidate %.2f us/iter; %s\n",
+       a, b, accept ? "keeping candidate" : "keeping starting settings");
+   if (!accept) current = initial;
+-  if (!isfinite(accept ? b : a)) throw "no verified CUDA execution configuration";
++  if (!isfinite(accept ? b : a)) throw "no verified execution configuration";
+   TuneConfig result(current.begin(), current.end());
+   log("Selected execution settings: %s\n", toString(result).c_str());
+   return result;
+ }
+-#endif
+ 
+ float Tune::maxBpw(FFTConfig fft) {
+ 
+@@ -590,19 +613,16 @@
+   quick = std::min(quick, 10);
+ 
+   if (execution_only) {
+-#ifdef CUDA_BACKEND
+     if (!tune_config || regs_only || variants_only || fine_pct > 0) throw "-tune execution cannot be combined with noconfig, regs, variants or fine";
+     FFTShape const shape = args->fftSpec.empty() ? FFTShape(FFT3161, 512, 7, 512) : shapes.front();
+     FFTConfig const fft{shape, shape.fft_type == FFT64 ? 101u : 202u, CARRY_AUTO};
+     auto const fftUses = TuneEntry::usesFor(*args, fft);
+     auto const selected = tuneExecution(fft, quick, fftUses);
++    if (selected.empty()) return;
+     File config = File::openAppend("config.txt");
+-    config.write("\n# CUDA execution settings selected and checked by -tune execution.\n-use ");
++    config.write("\n# Execution settings selected and checked by -tune execution.\n-use ");
+     config.write(toString(selected) + "\n");
+     return;
+-#else
+-    throw "-tune execution requires the CUDA build";
+-#endif
+   }
+ 
+   // Only (re)tune the register limits of the existing tune.txt entries -- those of the -fft shapes, if given, and those used for the
+@@ -666,9 +686,7 @@
+ 
+   // Look for best settings of various options.  Append best settings to config.txt.
+   if (tune_config) {
+-#ifdef CUDA_BACKEND
+     auto const originalFlags = args->flags;
+-#endif
+     vector<pair<string,int>> newConfigKeyVals;
+     vector<pair<string,int>> suggestedConfigKeyVals;
+ 
+@@ -1425,7 +1443,6 @@
+       args->flags["BIGLIT"] = to_string(best_biglit);
+     }
+ 
+-#ifdef CUDA_BACKEND
+     // These are enabled by an ordinary -tune, including on a fresh machine.
+     // Persist explicit off values too, so a rerun replaces old machine settings.
+     // Earlier searches also keep tentative sub-threshold winners in args, but
+@@ -1439,7 +1456,6 @@
+       newConfigKeyVals.emplace_back(key, stoi(value));
+       args->flags[key] = value;
+     }
+-#endif
+ 
+     // Output new settings to config.txt
+     File config = File::openAppend("config.txt");
+--- a/src/tune.h
++++ b/src/tune.h
+@@ -42,9 +42,7 @@
+   int tkOption = 0;
+ 
+   float maxBpw(FFTConfig fft);
+-#ifdef CUDA_BACKEND
+   TuneConfig tuneExecution(FFTConfig fft, int quick, const vector<KeyVal>& fftUses = {});
+-#endif
+   float zForBpw(float bpw, FFTConfig fft, u32);
+ 
+   // Whether this device's register usage can be tuned: CUDA, and AMD where the runtime reports the kernels' VGPRs
+--- a/src/Args.cpp
++++ b/src/Args.cpp
+@@ -346,7 +346,7 @@
+                      An -fft <spec> can be given on the command line to limit which FFTs are timed.
+                      Options are not required.  If present, the options are a comma separated list from below.
+                          noconfig     - Skip timings to find best config.txt settings.
+-                         execution    - (CUDA) Only retune graph batching, L2 persistence, PDL and NTT precomputation/layout.
++                         execution    - Only retune NTT precomputation/layout; CUDA also tunes graph batching, L2 persistence and PDL.
+                                         Ordinary -tune includes this pass automatically. Saves checked settings in config.txt.
+                                         Uses the first -fft shape, or 1:512:7:512 if none is given; leaves tune.txt alone.
+                          inplace      - Skip timings for not-in-place FFTs and NTTs.  All nVidia GPUs seem to prefer in-place FFTs and NTTs.
+--- a/src/Gpu.cpp
++++ b/src/Gpu.cpp
+@@ -322,6 +322,19 @@
+     auto const it = config.find(key);
+     return it == config.end() ? fallback : atoi(it->second.c_str());
+   };
++  if (requestedValue("PDL", 0)) {
++    // Mutable data must use explicit coherent loads while kernels overlap.
++    // Default const-pointer loads can become ld.global.nc. These modes failed
++    // full-residue checks with PDL on sm_120; .cg/.cs/.lu loads pass. Preserve
++    // the three higher digits, which access immutable twiddle tables.
++    int loads = requestedValue("LOADS", 0), originalLoads = loads;
++    for (int place : {1, 10}) {
++      int const mode = (loads / place) % 10;
++      if (mode < 2 || mode > 4) loads += (4 - mode) * place;
++    }
++    config["LOADS"] = to_string(loads);
++    if (doLog && loads != originalLoads) log("PDL requires coherent data loads; changing LOADS=%d to %d.\n", originalLoads, loads);
++  }
+   if (requestedValue("PDL", 0) && requestedValue("PDL_EARLY", 0) &&
+       requestedValue("GRAPHS", 1) && requestedValue("GRAPH_BATCH", 1) > 1) {
+     config["PDL_EARLY"] = "0";
+@@ -374,6 +387,7 @@
+                               "ZEROHACK_H",
+                               "ZEROHACK_W",
+                               "NO_ASM",
++                              "NO_INT128",
+                               "DEBUG",
+                               "CARRY64",
+                               "INPLACE",
+--- a/src/KernelCompiler.cpp
++++ b/src/KernelCompiler.cpp
+@@ -206,9 +206,16 @@
+   }
+ #endif
+   baseArgs = "-cl-finite-math-only -cl-std=" + clStd + ' ' + clArgs;
+-  // Rusticl is detected, other drivers with the same limitation can be handled with -use NO_INT128=1
++  // Intel's OpenCL compiler can crash on the optional 128-bit integer path.
++  // Select the existing 64-bit arithmetic implementation before compiling it.
++  // CUDA's C++ long long is 64-bit and must keep its original literal handling.
++  bool intelOpenCL = false;
++#ifndef CUDA_BACKEND
++  u32 vendor = 0;
++  intelOpenCL = clGetDeviceInfo(deviceId, CL_DEVICE_VENDOR_ID, sizeof(vendor), &vendor, nullptr) == CL_SUCCESS && vendor == 0x8086;
++#endif
+   bool const askedNoInt128 = clArgs.find("-DNO_INT128=1") != string::npos;
+-  bool const noInt128 = askedNoInt128 || isRusticl(deviceId);
++  bool const noInt128 = askedNoInt128 || isRusticl(deviceId) || intelOpenCL;
+   if (noInt128) { baseArgs = narrowLongLongLiterals(baseArgs) + (askedNoInt128 ? "" : " -DNO_INT128=1"); }
+ 
+   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);

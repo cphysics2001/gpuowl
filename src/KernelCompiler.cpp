@@ -13,6 +13,7 @@
 #include <future>
 #include <semaphore>
 #include <thread>
+#include <tuple>
 #include <algorithm>
 #include <utility>
 #include <filesystem>
@@ -206,9 +207,16 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   }
 #endif
   baseArgs = "-cl-finite-math-only -cl-std=" + clStd + ' ' + clArgs;
-  // Rusticl is detected, other drivers with the same limitation can be handled with -use NO_INT128=1
+  // Intel's OpenCL compiler can crash on the optional 128-bit integer path.
+  // Select the existing 64-bit arithmetic implementation before compiling it.
+  // CUDA's C++ long long is 64-bit and must keep its original literal handling.
+  bool intelOpenCL = false;
+#ifndef CUDA_BACKEND
+  u32 vendor = 0;
+  intelOpenCL = clGetDeviceInfo(deviceId, CL_DEVICE_VENDOR_ID, sizeof(vendor), &vendor, nullptr) == CL_SUCCESS && vendor == 0x8086;
+#endif
   bool const askedNoInt128 = clArgs.find("-DNO_INT128=1") != string::npos;
-  bool const noInt128 = askedNoInt128 || isRusticl(deviceId);
+  bool const noInt128 = askedNoInt128 || isRusticl(deviceId) || intelOpenCL;
   if (noInt128) { baseArgs = narrowLongLongLiterals(baseArgs) + (askedNoInt128 ? "" : " -DNO_INT128=1"); }
 
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);
@@ -505,6 +513,32 @@ static std::map<u64, string> memCache;
 static size_t memCacheBytes = 0;
 static constexpr size_t MEM_CACHE_LIMIT = size_t(1) << 30;
 
+#ifdef CUDA_BACKEND
+// A repeated tune sample loads the same PTX with the same register
+// directives. Keep the final image too. Never persist a limited image
+// to the ordinary disk cache. Both maps share the one-GiB byte budget.
+using LimitKey = tuple<u64, int, int>;
+static map<LimitKey, string> limitedImages;
+static size_t limitedBytes = 0;
+static constexpr size_t LIMIT_IMAGE_BUDGET = MEM_CACHE_LIMIT / 4;
+
+static string findLimitedImage(LimitKey key) {
+  lock_guard lock{memCacheMutex};
+  auto it = limitedImages.find(key);
+  return it == limitedImages.end() ? string{} : it->second;
+}
+
+static void keepLimitedImage(LimitKey key, string image) {
+  lock_guard lock{memCacheMutex};
+  size_t const n = image.size();
+  if (!n || n > LIMIT_IMAGE_BUDGET - limitedBytes || n > MEM_CACHE_LIMIT - memCacheBytes) return;
+  if (limitedImages.try_emplace(key, std::move(image)).second) {
+    memCacheBytes += n;
+    limitedBytes += n;
+  }
+}
+#endif
+
 KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kernelName, const string& args) const {
   Timer const timer;
   bool fromCache = true;
@@ -520,8 +554,23 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   Program program;
   string cacheFile;
   u64 const key = SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0];
+#ifdef CUDA_BACKEND
+  // A rejected shared-memory-spill directive may fall back to a
+  // different program. Keep such compiles on their original path.
+  bool const constrained = maxRegs > 0 || minBlocks > 0;
+  bool const keepLimit = useMemCache && constrained && !smemSpill && !asmDump;
+  LimitKey const limitKey{key, maxRegs, minBlocks};
+  bool loadedLimit = false;
+  if (keepLimit) {
+    string const bytes = findLimitedImage(limitKey);
+    if (!bytes.empty()) {
+      program = loadBinaryBytes(context, deviceId, bytes, kernelName);
+      loadedLimit = bool(program);
+    }
+  }
+#endif
 
-  if (useCache) {
+  if (!program && useCache) {
     string const f = kernelName + '-' + to_hex(key);
     cacheFile = cacheDir + '/' + f;
     program = loadBinary(context, deviceId, cacheFile);
@@ -561,14 +610,13 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   if (!fromCache && useMemCache) {
     string bytes = getBinary(program.get());
     std::lock_guard lock{memCacheMutex};
-    if (memCacheBytes + bytes.size() <= MEM_CACHE_LIMIT) {
-      memCacheBytes += bytes.size();
-      memCache.emplace(key, std::move(bytes));
-    }
+    size_t const n = bytes.size();
+    if (n <= MEM_CACHE_LIMIT - memCacheBytes && memCache.try_emplace(key, std::move(bytes)).second)
+      memCacheBytes += n;
   }
 
 #ifdef CUDA_BACKEND
-  if ((maxRegs > 0 || minBlocks > 0) && !cudaSetKernelRegLimit(program.get(), kernelName.c_str(), maxRegs, minBlocks, smemSpill)) {
+  if (constrained && !loadedLimit && !cudaSetKernelRegLimit(program.get(), kernelName.c_str(), maxRegs, minBlocks, smemSpill)) {
     log("Can't apply the register limit (maxrregcount %d, minblocks %d) to %s\n", maxRegs, minBlocks, kernelName.c_str());
     throw "Can't apply register limit to " + kernelName;
   }
@@ -579,6 +627,10 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
     log("Can't find %s in %s\n", kernelName.c_str(), fileName.c_str());
     throw "Can't find "s + kernelName + " in " + fileName;
   }
+
+#ifdef CUDA_BACKEND
+  if (keepLimit && !loadedLimit) keepLimitedImage(limitKey, getBinary(program.get()));
+#endif
 
   if (!fromCache) {
     // At -v 10, keep this line as filtered as the assembly/PTX dump itself -- otherwise every

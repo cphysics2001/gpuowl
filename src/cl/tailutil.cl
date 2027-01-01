@@ -219,7 +219,7 @@ void OVERLOAD reverse2(local T2_GF61 *lds2, T2_GF61 *u) {
 // reversed parts between the two half-workgroups (revCrossLine); the pair of lines 0 and H/2 pairs each line with itself, line 0
 // offset by one (reverse2).  Only the LDS addresses differ, so they are selected rather than branched on.  A separate line-0 code
 // path (run by a single workgroup) made the ROCm compiler size the whole kernel's VGPRs for it.
-void OVERLOAD revLineOrSelf(local T2_GF61 *lds2, T2_GF61 *u, bool line0) {
+void OVERLOAD revLineOrSelf(local T2_GF61 *lds2, T2_GF61 *u, bool line0, bool fwd) {
   u32 me = get_local_id(0);
   u32 lowMe = me % WG;
   u32 myHalf = me / WG;
@@ -229,10 +229,23 @@ void OVERLOAD revLineOrSelf(local T2_GF61 *lds2, T2_GF61 *u, bool line0) {
   if (SHUFL_BYTES_H >= 8) {
     local T2_GF61 *ldsOut = lds2 + outHalf * (LDS_SHUFL_BYTES(2) / sizeof(T2_GF61));
     local T2_GF61 *ldsIn  = lds2 + myHalf * (LDS_SHUFL_BYTES(2) / sizeof(T2_GF61));
+#if HAS_PTX>=1200 && WG == 64 && NH == 8 && LDSMUL_H == 1 && (REUSE289 & 8) && SHUFL_BYTES_H >= 16
+    // The mapping g -> -g-off (mod 256) is its own inverse. Write
+    // into the four slots that were just read by this same lane.
+    if (!fwd) {
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) ldsIn[WG*i+lowMe]=u[i+NH/2];
+      bar();
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) u[i+NH/2]=ldsOut[(WG*(NH/2-i)-lowMe-off)%(NH/2*WG)];
+    } else
+#endif
+    {
     bar();
     for (u32 i = 0; i < NH/2; ++i) { ldsOut[(WG * (NH/2 - 1 - i) + WG - lowMe - off) % (NH/2 * WG)] = u[i + NH/2]; }
     bar();
     for (u32 i = 0; i < NH/2; ++i) { u[i + NH/2] = ldsIn[WG * i + lowMe]; }
+    }
   }
 
   else if (SHUFL_BYTES_H == 4) {
@@ -272,10 +285,23 @@ void OVERLOAD revLinePfa(local T2_GF61 *lds2, T2_GF61 *u, bool line0, bool bump,
   if (SHUFL_BYTES_H >= 8) {
     local T2_GF61 *ldsOut = lds2 + outHalf * (LDS_SHUFL_BYTES(2) / sizeof(T2_GF61));
     local T2_GF61 *ldsIn  = lds2 + myHalf * (LDS_SHUFL_BYTES(2) / sizeof(T2_GF61));
+#if HAS_PTX>=1200 && WG == 64 && NH == 8 && LDSMUL_H == 1 && (REUSE289 & 8) && SHUFL_BYTES_H >= 16
+    // The mapping g -> -g-off (mod 256) is its own inverse. Write
+    // into the four slots that were just read by this same lane.
+    if (!fwd) {
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) ldsIn[WG*i+lowMe]=u[i+NH/2];
+      bar();
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) u[i+NH/2]=ldsOut[(WG*(NH/2-i)-lowMe-off)%(NH/2*WG)];
+    } else
+#endif
+    {
     bar();
     for (u32 i = 0; i < NH/2; ++i) { ldsOut[(WG * (NH/2 - 1 - i) + WG - lowMe - off) % (NH/2 * WG)] = u[i + NH/2]; }
     bar();
     for (u32 i = 0; i < NH/2; ++i) { u[i + NH/2] = ldsIn[WG * i + lowMe]; }
+    }
   }
 
   else if (SHUFL_BYTES_H == 4) {
@@ -449,7 +475,7 @@ void OVERLOAD reverse2(local F2_GF31 *lds2, F2_GF31 *u) {
 }
 
 // 32-bit version of revLineOrSelf above: one code path for both kinds of line pair in the double-wide tailSquare/tailMul.
-void OVERLOAD revLineOrSelf(local F2_GF31 *lds2, F2_GF31 *u, bool line0) {
+void OVERLOAD revLineOrSelf(local F2_GF31 *lds2, F2_GF31 *u, bool line0, bool fwd) {
   u32 me = get_local_id(0);
   u32 lowMe = me % WG;
   u32 myHalf = me / WG;
@@ -459,10 +485,23 @@ void OVERLOAD revLineOrSelf(local F2_GF31 *lds2, F2_GF31 *u, bool line0) {
   if (SHUFL_BYTES_H >= 4) {
     local F2_GF31 *ldsOut = lds2 + outHalf * (LDS_SHUFL_BYTES(2) / sizeof(F2_GF31));
     local F2_GF31 *ldsIn  = lds2 + myHalf * (LDS_SHUFL_BYTES(2) / sizeof(F2_GF31));
+#if HAS_PTX>=1200 && WG == 64 && NH == 8 && LDSMUL_H == 1 && (REUSE289 & 16) && SHUFL_BYTES_H >= 8
+    // The mapping g -> -g-off (mod 256) is its own inverse. Write
+    // into the four slots that were just read by this same lane.
+    if (!fwd) {
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) ldsIn[WG*i+lowMe]=u[i+NH/2];
+      bar();
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) u[i+NH/2]=ldsOut[(WG*(NH/2-i)-lowMe-off)%(NH/2*WG)];
+    } else
+#endif
+    {
     bar();
     for (u32 i = 0; i < NH/2; ++i) { ldsOut[(WG * (NH/2 - 1 - i) + WG - lowMe - off) % (NH/2 * WG)] = u[i + NH/2]; }
     bar();
     for (u32 i = 0; i < NH/2; ++i) { u[i + NH/2] = ldsIn[WG * i + lowMe]; }
+    }
   }
 
   // One last bar() is needed when sharing LDS memory, as in revCrossLine.
@@ -484,10 +523,23 @@ void OVERLOAD revLinePfa(local F2_GF31 *lds2, F2_GF31 *u, bool line0, bool bump,
   if (SHUFL_BYTES_H >= 4) {
     local F2_GF31 *ldsOut = lds2 + outHalf * (LDS_SHUFL_BYTES(2) / sizeof(F2_GF31));
     local F2_GF31 *ldsIn  = lds2 + myHalf * (LDS_SHUFL_BYTES(2) / sizeof(F2_GF31));
+#if HAS_PTX>=1200 && WG == 64 && NH == 8 && LDSMUL_H == 1 && (REUSE289 & 16) && SHUFL_BYTES_H >= 8
+    // The mapping g -> -g-off (mod 256) is its own inverse. Write
+    // into the four slots that were just read by this same lane.
+    if (!fwd) {
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) ldsIn[WG*i+lowMe]=u[i+NH/2];
+      bar();
+#pragma unroll
+      for (u32 i=0;i<NH/2;++i) u[i+NH/2]=ldsOut[(WG*(NH/2-i)-lowMe-off)%(NH/2*WG)];
+    } else
+#endif
+    {
     bar();
     for (u32 i = 0; i < NH/2; ++i) { ldsOut[(WG * (NH/2 - 1 - i) + WG - lowMe - off) % (NH/2 * WG)] = u[i + NH/2]; }
     bar();
     for (u32 i = 0; i < NH/2; ++i) { u[i + NH/2] = ldsIn[WG * i + lowMe]; }
+    }
   }
 
   F2_GF31 a0 = u[0], h0 = u[NH/2];

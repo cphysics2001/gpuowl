@@ -10,6 +10,7 @@
 #define LDSMUL        LDSMUL_W
 #define UNROLL        UNROLL_W
 #define HOIST         HOIST_W
+#define BCAST_SLOT    BCAST_SLOT_W
 #define SAVE_ONE_MUL  0          // Radeon VII weirdness where saving one mul in width variant 2 was slower
 #define DOING_HEIGHT  0          // Flags to work around any optimizer weirdness where common code performs better in fft_WIDTH and worse in fft_HEIGHT or vice versa
 #define DOING_WIDTH   1
@@ -67,8 +68,20 @@ void OVERLOAD fft_WIDTH2(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 #if NTT_GF61
 
 // Three versions.  fft_WIDTH1 and fft_WIDTH2 are for the two carryFused calls where a future version might save some data from call 1 for use in call 2.
+#if (CARRY646&3) && DOING_WIDTH
+void OVERLOAD fft_WIDTH(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe, false); }
+#else
 void OVERLOAD fft_WIDTH(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe); }
+#endif
+#if (CARRY646&3) && DOING_WIDTH
+void OVERLOAD fft_WIDTH1(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe, true); }
+#else
 void OVERLOAD fft_WIDTH1(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe); }
+#endif
+#if (CARRY646&3) && DOING_WIDTH
+void OVERLOAD fft_WIDTH2(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe, false); }
+#else
 void OVERLOAD fft_WIDTH2(local GF61 *lds, GF61 *u, TrigGF61 trig, u32 numWG, u32 lowMe) { fft_common(lds, u, trig, numWG, lowMe); }
+#endif
 
 #endif

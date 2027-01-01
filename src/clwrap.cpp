@@ -331,8 +331,13 @@ string getShortInfo(cl_device_id device) { return getDeviceName(device); }
 cl_device_id getDevice(u32 argsDeviceId) {
   auto devices = getAllDeviceIDs();
   if (devices.empty()) {
-    log("No OpenCL device found. Check clinfo\n");
-    throw("No OpenCL device found. Check clinfo");
+#ifdef CUDA_BACKEND
+    const char* reason = "No CUDA device available. Check nvidia-smi, driver status and GPU visibility";
+#else
+    const char* reason = "No OpenCL device found. Check clinfo";
+#endif
+    log("%s\n", reason);
+    throw reason;
   }
   if (argsDeviceId >= devices.size()) {
     log("Requested device #%u, but only %u devices found\n", argsDeviceId, unsigned(devices.size()));
@@ -511,11 +516,12 @@ void finish(cl_queue q) { CHECK1(clFinish(q)); }
 EventHolder run(cl_queue queue, cl_kernel kernel,
                 size_t groupSizeX, size_t workSizeX, size_t workSizeY,
                 vector<cl_event>&& waits,
-                const string &name, bool genEvent) {
+                const string &name, bool genEvent, size_t offsetX) {
   cl_event event{};
   size_t workSizes[2] = {workSizeX, workSizeY};
   size_t groupSizes[2] = {groupSizeX, 1};
-  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, nullptr, workSizes, groupSizes,
+  size_t offsets[2] = {offsetX, 0};
+  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, offsetX ? offsets : nullptr, workSizes, groupSizes,
                                 u32(waits.size()), waits.empty() ? 0 : waits.data(), genEvent ? &event : nullptr),
          name.c_str());
   return genEvent ? EventHolder{event} : EventHolder{};
@@ -653,5 +659,6 @@ bool clIsGraphSupported(cl_device_id) { return 0; }
 int clGraphBeginRecording(cl_command_queue) { return CL_INVALID_VALUE; }
 int clGraphEndRecording(cl_command_queue, cl_graph*) { return CL_INVALID_VALUE; }
 int clGraphLaunch(cl_graph) { return CL_INVALID_VALUE; }
+int clGraphRepeat(cl_graph, unsigned, int, int, cl_graph*) { return CL_INVALID_VALUE; }
 int clReleaseGraph(cl_graph) { return CL_INVALID_VALUE; }
 #endif

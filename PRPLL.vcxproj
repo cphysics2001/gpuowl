@@ -101,6 +101,7 @@
   <PropertyGroup Label="UserMacros">
     <StaticRuntime Condition="'$(StaticRuntime)'==''">true</StaticRuntime>
     <StaticCUDA Condition="'$(StaticCUDA)'==''">false</StaticCUDA>
+    <PTXCompilerLib Condition="Exists('$(CUDA_PATH)\include\nvPTXCompiler.h')">nvptxcompiler_static.lib;</PTXCompilerLib>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='OpenCL-Debug'">
     <OutDir>$(ProjectDir)build-msvc\OpenCL\Debug\</OutDir>
@@ -200,12 +201,12 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="('$(Configuration)'=='CUDA-Debug' Or '$(Configuration)'=='CUDA-Release') And '$(StaticCUDA)'!='true'">
     <Link>
-      <AdditionalDependencies>cuda.lib;nvrtc.lib;Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>cuda.lib;nvrtc.lib;$(PTXCompilerLib)Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="('$(Configuration)'=='CUDA-Debug' Or '$(Configuration)'=='CUDA-Release') And '$(StaticCUDA)'=='true'">
     <Link>
-      <AdditionalDependencies>cuda.lib;nvrtc_static.lib;nvrtc-builtins_static.lib;nvptxcompiler_static.lib;User32.lib;Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>cuda.lib;nvrtc_static.lib;nvrtc-builtins_static.lib;$(PTXCompilerLib)User32.lib;Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

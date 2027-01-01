@@ -9,6 +9,16 @@ CUDA = 0
 STATIC_RUNTIME = 0
 STATIC_CUDA = 0
 
+# CUDA builds find NVRTC and the PTX compiler in /usr/local/cuda.  To use NVIDIA's separate redistributable archives instead
+# (each has include/ and lib/), name them, e.g.
+# make CUDA=1 NVRTC_ROOT=/path/to/cuda_nvrtc-linux-x86_64-13.2.78-archive PTXC_ROOT=/path/to/libnvptxcompiler-linux-x86_64-13.2.78-archive
+NVRTC_ROOT ?=
+PTXC_ROOT ?=
+CUDA_ROOT_INCS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-I$(r)/include)
+CUDA_ROOT_LIBS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-L$(r)/lib)
+NVPTX_COMPILER ?= $(if $(wildcard $(addsuffix /include/nvPTXCompiler.h,$(PTXC_ROOT) /usr/local/cuda)),1,0)
+PTXC_LIBS = $(if $(filter 1,$(NVPTX_COMPILER)),-lnvptxcompiler_static)
+
 # Uncomment below as desired to set a particular compiler or force a debug build:
 # CXX = g++-12
 # DEBUG = 1
@@ -22,12 +32,12 @@ CXX ?= g++
 ifeq ($(CUDA), 1)
  BIN=build-cuda
  CUDASRCS1 = clwrap_cuda.cpp cudawrap.cpp
- CUDAFLAGS = -DCUDA_BACKEND -Isrc/cuda -I/usr/local/cuda/include
+ CUDAFLAGS = -DCUDA_BACKEND -DPRPLL_HAVE_NVPTXCOMPILER=$(NVPTX_COMPILER) -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
  CUDAOBJS = $(CUDASRCS1:%.cpp=$(BIN)/%.o)
  ifeq ($(STATIC_CUDA), 1)
-  OPENCL_LIBS = -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static -Wl,--end-group -lcuda -lpthread -ldl
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static $(PTXC_LIBS) -Wl,--end-group -lcuda -lpthread -ldl
  else
-  OPENCL_LIBS = -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc -lcuda -lpthread
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc $(PTXC_LIBS) -lcuda -lpthread -ldl
  endif
 else
  BIN=build-release
@@ -118,13 +128,11 @@ $(DEPDIR)/%.d: ;
 
 src/version.cpp : src/version.inc
 
-# The version string compiled into the binary and reported to PrimeNet in
-# every result. Defaults to `git describe` of the checkout; a build from an
-# exported tree (no .git) or a packager that wants the upstream string passes
-# it explicitly: make VERSION=v8.0-57-g6cb4c12
-VERSION ?= $(notdir $(shell git describe --tags --long --dirty --always 2>/dev/null))
+# Preserve the identity of this candidatepool2 experiment when built
+# from an exported source tree. Packagers may still pass VERSION=...
+VERSION ?= ntt-7ee576c-wavefront-research-810
 ifeq ($(strip $(VERSION)),)
-$(warning No git checkout to take the version from, building as "unknown"; pass VERSION=... to set it)
+$(warning Empty build version, pass VERSION=... to set it)
 override VERSION := unknown
 endif
 
